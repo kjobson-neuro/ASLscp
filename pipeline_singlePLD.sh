@@ -1,396 +1,603 @@
 #!/bin/bash
+#
+# ASLscp Pipeline - Minimal ASL Pre-processing and CBF Calculation
+# Original script by Manuel Taso
+# Edited, added and uploaded to FW by krj
+#
+# Processes Siemens and GE ASL data for CBF calculation
+#
 
-## script created by Manuel Taso
-## script edited, added to and uploaded to FW by krj
+set -euo pipefail
 
-##
-### Minimal ASL Pre-processing and CBF Calculation
-### Processing Siemens and GE data
-##
+# ==============================================================================
+# INPUT VARIABLES
+# ==============================================================================
 
-# Load config or inputs manually
-CmdName=$(basename "$0")
-Syntax="${CmdName} [-c config][-a ASLZip][-m M0Zip][-s SubjectID][-j JSON][-v][-n][-l]"
-function sys {
-    [ -n "${opt_n}${opt_v}" ] && echo "$@" 1>&2
-    [ -n "$opt_n" ] || "$@"
-}
+script_name=$(basename "$0")
+syntax="${script_name} [-a ASL input][-m M0 input][-s SubjectID][-l LD][-p PLD][-n NBS][-t T1w][-e]"
 
-while getopts a:c:i:m:s:nvl arg
-do
+while getopts "a:c:l:m:n:p:s:t:e" arg; do
     case "$arg" in
-        a|c|j|m|n|s|v)
-                  eval "opt_${arg}='${OPTARG:=1}'" ;;
+        a) opt_a="$OPTARG" ;;
+        c) opt_c="$OPTARG" ;;
+        e) opt_e=1 ;;
+        l) opt_l="$OPTARG" ;;
+        m) opt_m="$OPTARG" ;;
+        n) opt_n="$OPTARG" ;;
+        p) opt_p="$OPTARG" ;;
+        s) opt_s="$OPTARG" ;;
+        t) opt_t="$OPTARG" ;;
+        *) echo "Usage: $syntax" >&2; exit 1 ;;
     esac
 done
-shift $(( $OPTIND - 1))
+shift $((OPTIND - 1))
 
-# Check if there is a config
-# If so, load info from config,
-# If not, load data manually
-if [ -n "$opt_c" ]
-then
-	ConfigJsonFile="$opt_c"
+# Determine config file location
+if [ -n "${opt_c:-}" ]; then
+    config_json_file="$opt_c"
 else
-	ConfigJsonFile="${FLYWHEEL:=.}/config.json"
+    config_json_file="${FLYWHEEL:-.}/config.json"
 fi
 
-if [ -n "$opt_a" ]; then
-	asl_zip="$opt_a"
+# Load ASL input path
+if [ -n "${opt_a:-}" ]; then
+    asl_zip="$opt_a"
 else
-	asl_zip=$( jq '.inputs.dicom_asl.location.path' "$ConfigJsonFile" | tr -d '"' )
+    asl_zip=$(jq -r '.inputs.asl.location.path' "$config_json_file")
 fi
 
-if [ -n "$opt_m" ]; then
-        m0_zip="$opt_m"
+# Load M0 input path
+if [ -n "${opt_m:-}" ]; then
+    m0_zip="$opt_m"
 else
-        m0_zip=$( jq '.inputs.dicom_m0.location.path' "$ConfigJsonFile" | tr -d '"' )
+    m0_zip=$(jq -r '.inputs.m0.location.path' "$config_json_file")
 fi
 
-# If the container is being used outside of FW, a JSON file can be fed into the container
-if [ -n "$opt_j" ]; then
-	input_json="$opt_j"
-fi
-# If the data is GE, we need to skip some processing
-if [ -n "$opt_g"]; then
-        ge_data="$opt_g"
+# Load optional T1w input path
+if [ -n "${opt_t:-}" ]; then
+    t1w_input="$opt_t"
 else
-        ge_data=$( jq '.config.ge' "$ConfigJsonFile" | tr -d '"' )
+    t1w_input=$(jq -r '.inputs.t1w.location.path // empty' "$config_json_file")
 fi
 
-# Set file paths
-flywheel="/flywheel/v0"
-[ -e "$flywheel" ] || mkdir "$flywheel"
+# Load optional parameters from config or command line
+ld_input="${opt_l:-$(jq -r '.config.ld // empty' "$config_json_file")}"
+pld_input="${opt_p:-$(jq -r '.config.pld // empty' "$config_json_file")}"
+nbs_input="${opt_n:-$(jq -r '.config.nbs // empty' "$config_json_file")}"
+m0scale_input="$(jq -r '.config.m0_scale // empty' "$config_json_file")"
 
-data_dir="${flywheel}/input"
+# Skip extended analysis flag (registration, atlas, PDF)
+if [ -n "${opt_e:-}" ]; then
+    skip_extended="true"
+else
+    skip_extended=$(jq -r '.config.skip_extended // false' "$config_json_file" 2>/dev/null || echo "false")
+fi
+
+# Optional T1w registration (boolean config option)
+run_t1w_reg=$(jq -r '.config.run_t1w_reg // false' "$config_json_file" 2>/dev/null || echo "false")
+
+
+# ==============================================================================
+# DIRECTORY SETUP
+# ==============================================================================
+
+flywheel_dir="/flywheel/v0"
+[ -e "$flywheel_dir" ] || mkdir "$flywheel_dir"
+
+data_dir="${flywheel_dir}/input"
 [ -e "$data_dir" ] || mkdir "$data_dir"
 
-export_dir="${flywheel}/output"
+export_dir="${flywheel_dir}/output"
 [ -e "$export_dir" ] || mkdir "$export_dir"
 
-std="${data_dir}/std"
-[ -e "$std" ] || mkdir "$std"
+std_dir="${data_dir}/std"
+[ -e "$std_dir" ] || mkdir "$std_dir"
 
-viz="${export_dir}/viz"
-[ -e "$viz" ] || mkdir "$viz"
+viz_dir="${export_dir}/viz"
+[ -e "$viz_dir" ] || mkdir "$viz_dir"
 
-workdir="${flywheel}/work"
-[ -e "$workdir" ] || mkdir "$workdir"
+work_dir="${flywheel_dir}/work"
+[ -e "$work_dir" ] || mkdir "$work_dir"
 
-m0_dcmdir="${workdir}/m0_dcmdir"
-[ -e "$m0_dcmdir" ] || mkdir "$m0_dcmdir"
+m0_dcm_dir="${work_dir}/m0_dcmdir"
+[ -e "$m0_dcm_dir" ] || mkdir "$m0_dcm_dir"
 
-asl_dcmdir="${workdir}/asl_dcmdir"
-[ -e "$asl_dcmdir" ] || mkdir "$asl_dcmdir"
+asl_dcm_dir="${work_dir}/asl_dcmdir"
+[ -e "$asl_dcm_dir" ] || mkdir "$asl_dcm_dir"
 
-stats="${export_dir}/stats"
-[ -e "$stats" ] || mkdir "$stats"
+t1w_dcm_dir="${work_dir}/t1w_dcmdir"
+[ -e "$t1w_dcm_dir" ] || mkdir "$t1w_dcm_dir"
 
-exe_dir="${flywheel}/workflows"
+stats_dir="${export_dir}/stats"
+[ -e "$stats_dir" ] || mkdir "$stats_dir"
+
+exe_dir="${flywheel_dir}/workflows"
 [ -e "$exe_dir" ] || mkdir "$exe_dir"
 
-if [ $ge_data == TRUE ]; then
-    ## add GE processing here
-    echo "GE processing"
-else
-    ### Get information about the scan
-    touch ${workdir}/metadata.txt
+# ==============================================================================
+# UTILITY FUNCTIONS
+# ==============================================================================
 
-    python3 ${exe_dir}/flywheel_context.py
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+}
 
-    # Check if metadata was created successfully
-    if [ ! -f "${workdir}/metadata.txt" ]; then
-        echo "ERROR: Failed to generate metadata file"
-    fi
+log_error() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: $*" >&2
+}
 
-    # Source the metadata for use in bash (parse JSON)
-    METADATA_FILE="${workdir}/metadata.txt"
-    echo "Metadata file created at: $METADATA_FILE"
+die() {
+    log_error "$@"
+    exit 1
+}
 
-    ### Data Preprocessing
-    # Check if the data is a zip file
-    # Unzip if so
+is_valid_number() {
+    [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]
+}
 
-    if file "$asl_zip" | grep -q 'Zip archive data'; then
-	    unzip -d "$asl_dcmdir" "$asl_zip"  
-	    dcm2niix -f %d -b y -o ${asl_dcmdir}/ "$asl_dcmdir"
-    else
-	    cp -r "$asl_zip" ${asl_dcmdir}/
-	    dcm2niix -f %d -b y -o ${asl_dcmdir}/ "$asl_zip"
-    fi
+# ==============================================================================
+# PIPELINE CONSTANTS
+# ==============================================================================
 
-    if file "$m0_zip" | grep -q 'Zip archive data'; then
-	    unzip -d "$m0_dcmdir" "$m0_zip"
-	    dcm2niix -f %d -b y -o ${m0_dcmdir}/ "$m0_dcmdir"
-    else
-	    cp -r "$m0_zip" ${m0_dcmdir}/
-	    dcm2niix -f %d -b y -o ${m0_dcmdir}/ "$m0_zip"
-    fi
+# ROI atlases for statistical analysis
+readonly roi_list=("arterial2" "cortical" "subcortical" "thalamus" "landau" "schaefer2018")
 
-    # Dcm2niix doesn't always work first try, so check and redo if files aren't present
+# ROI atlases included in visualization/PDF output (without thalamus)
+readonly viz_roi_list=("arterial2" "cortical" "subcortical" "schaefer2018")
 
-    attempt=1
-    max_attempt=2
-
-    # Loop until both files are found or max attempts are reached
-    while (( attempt <= max_attempt )); do
-        echo "Attempt $attempt of $max_attempts..."
-
-        # Use find to locate the files
-        asl_file=$(find "$asl_dcmdir" -maxdepth 1 -type f -name "*ASL.nii")
-        m0_file=$(find "$m0_dcmdir" -maxdepth 1 -type f -name "*M0.nii")
-
-        # Debugging output
-        echo "ASL file: $asl_file"
-        echo "M0 file: $m0_file"
-
-        if [[ -n "$asl_file" && -n "$m0_file" ]]; then
-            echo "Both files found: $asl_file and $m0_file"
-            break  # Exit the loop
-        else
-            if (( attempt < max_attempt )); then
-                echo "Files missing. Retrying..."
-                for dir_name in ${asl_zip} ${m0_zip}
-                    do
-                    dcm2niix -f %d -b y -o ${workdir}/ ${dir_name}/
-                done
-
-            else
-                echo "Files still missing after $max_attempts attempts. Exiting."
-                exit 1  # Exit with error code
-            fi
-        fi
-        (( attempt++ ))
-        sleep 5  # Optional: Wait a few seconds before retrying
-    done
-
-    # Extract dicom header info to get parameters for cbf calculation
-    # Exception so that any type of file can be taken in
-    dcm_file=$(find "${m0_dcmdir}" -type f ! -name "*.nii" ! -name "*.nii.gz" ! -name "*.json" | head -n 1)
-
-    # If the dicoms are not there or cannot be found, exit
-    if [ -z "$dcm_file" ]; then
-	    echo "No dicom file!"
-	    exit 1
-    fi
-
-    # Check optional variables in configs and convert "null" to empty string
-    config_ld=$( jq -r '.config.ld // empty' "$ConfigJsonFile" )
-    config_pld=$( jq -r '.config.pld // empty' "$ConfigJsonFile" )
-    config_nbs=$( jq -r '.config.nbs // empty' "$ConfigJsonFile" )
-    config_m0scale=$( jq -r '.config.m0_scale // empty' "$ConfigJsonFile" )
-
-    if [ -n "$input_json" ]; then
-        ## Parse JSON file
-        echo "Parsing JSON file for parameters."
-        ld=$(jq -r '.ld // empty' "$input_json")
-        echo "ld: ${ld}"
-        pld=$(jq -r '.pld // empty' "$input_json")
-        echo "pld: ${pld}"
-        nbs=$(jq -r '.nbs // empty' "$input_json")
-        echo "nbs: ${nbs}"
-        m0_scale=$(jq -r '.m0_scale // empty' "$input_json")
-        echo "m0_scale: ${m0_scale}"
-    elif [ -n "$config_ld" ] && [ -n "$config_pld" ] && [ -n "$config_nbs" ] && [ -n "$config_m0scale" ]; then
-        echo "Parsing Flywheel input for parameters."
-        ld=${config_ld}
-        echo "ld: ${ld}"
-        pld=${config_pld}
-        echo "pld: ${pld}"
-        nbs=${config_nbs}
-        echo "nbs: ${nbs}"
-        m0_scale=${config_m0scale}
-        echo "m0_scale: ${m0_scale}"
-    else
-        echo "Extracting parameters from DICOM files."
-        echo $dcm_file
-        ld=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[0\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
-        echo "ld: ${ld}"
-        pld=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[1\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
-        echo "pld: ${pld}"
-        nbs=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[11\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
-        echo "nbs: ${nbs}"
-        m0_scale=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[20\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
-        echo "m0_scale: ${m0_scale}"
-    fi
-
-    if [[ -z "$ld" || -z "$pld" || -z "$nbs" || -z "$m0_scale" ]]; then
-        echo "Error: One or more required variables are unset or empty."
-        exit 1
-    fi
-
-    # Merge Data
-    fslmerge -t ${workdir}/all_data.nii.gz $m0_file $asl_file
-
-    # Motion correction
-    mcflirt -in ${workdir}/all_data.nii.gz -out ${workdir}/mc.nii.gz
-
-    # Split the data back up after motion correction
-    fslroi ${workdir}/mc.nii.gz ${workdir}/m0_mc.nii.gz 0 1
-    fslroi ${workdir}/mc.nii.gz ${workdir}/m0_ir_mc.nii.gz 0 2
-    fslroi ${workdir}/mc.nii.gz ${workdir}/asl_mc.nii.gz 2 -1
-
-    # Skull-Stripping
-    ${FREESURFER_HOME}/bin/mri_synthstrip -i ${workdir}/m0_mc.nii.gz -m ${workdir}/mask.nii.gz
-
-    # Erode mask and use on CBF map
-    fslmaths ${workdir}/mask.nii.gz -ero ${workdir}/mask_ero.nii.gz
-
-    # Merge all data then motion correction by running mcflirt
-    # If statment to check for nbs of 3 - this is from old data, should not come up for any protocol 2023 and on
-    if [ "$nbs" == 3 ]; then
-        asl_file --data=${workdir}/asl_mc.nii.gz --ntis=1 --iaf=ct --diff --out=${workdir}/sub.nii.gz
-        echo "nbs is 3, switching label and control"
-    else
-        asl_file --data=${workdir}/asl_mc.nii.gz --ntis=1 --iaf=tc --diff --out=${workdir}/sub.nii.gz
-        echo "nbs is greater than 3, no changes made to pipeline"
-    fi
-
-    fslmaths ${workdir}/sub.nii.gz -Tmean ${workdir}/sub_av.nii.gz
-
-    ### Calculate CBF
-    python3 /flywheel/v0/workflows/cbf_calc.py -m0 ${workdir}/m0_mc.nii.gz -asl ${workdir}/sub_av.nii.gz -m ${workdir}/mask.nii.gz -ld $ld -pld $pld -nbs $nbs -scale $m0_scale -out ${workdir}
-    fslmaths ${workdir}/cbf.nii.gz -mas ${workdir}/mask_ero.nii.gz ${workdir}/cbf_mas.nii.gz
-
-    # Check what number is in the file name
-    sidecar_json="${asl_file%.nii*}.json"      # works for .nii and .nii.gz
-    qt1_capable=false                          # pessimistic default
-
-    if [[ -f "$sidecar_json" ]]; then
-        while IFS= read -r s; do
-            # Rule 1 – exact Upenn research sequence
-            if [[ $s =~ %CustomerSeq%\\upenn_spiral_pcasl ]]; then
-                qt1_capable=true; break
-            fi
-            # Rule 2 – GE spiral Vnn (nn ≥ 23) *without* _Hwem
-            if [[ $s =~ %CustomerSeq%\\SPIRAL_V([0-9]{2})_GE ]]; then
-                ver=${BASH_REMATCH[1]}
-                (( 10#$ver >= 23 )) && [[ ! $s =~ _Hwem ]] && { qt1_capable=true; break; }
-            fi
-        done < <(jq -r '.. | strings' "$sidecar_json")
-    else
-        echo "Warning: side‑car JSON not found – falling back to filename test."
-    fi
-
-    # If the version is 22 or lower, we cannot generate T1 and we will skip
-    if [ "$qt1_capable" = true ]; then
-        echo "Version is greater than 22. Generating quantitative T1."
-    # Fit T1 with function z. Skip this step for the recover project bc t1 data is messed up.
-        python3 /flywheel/v0/workflows/t1fit.py -m0_ir ${workdir}/m0_ir_mc.nii.gz -m ${workdir}/mask.nii.gz -out ${workdir} -stats ${stats}
-    else
-        echo "Version is 22 or lower. Cannot generate quantitative T1."
-    fi
-
-    # Smoothing ASL image subject space, deforming images to match template
-    fslmaths ${workdir}/sub_av.nii.gz -s 1.5 -mas ${workdir}/mask.nii.gz ${workdir}/s_asl.nii.gz 
-    ${ANTSPATH}/antsRegistration --dimensionality 3 --transform "Affine[0.25]" --metric "MI[${std}/batsasl/bats_asl_masked.nii.gz,${workdir}/s_asl.nii.gz,1,32]" --convergence 100x20 --shrink-factors 4x1 --smoothing-sigmas 2x0mm --transform "SyN[0.1]" --metric "CC[${std}/batsasl/bats_asl_masked.nii.gz,${workdir}/s_asl.nii.gz,1,1]" --convergence 40x20 --shrink-factors 2x1 --smoothing-sigmas 2x0mm  --output "[${workdir}/ind2temp,${workdir}/ind2temp_warped.nii.gz,${workdir}/temp2ind_warped.nii.gz]" --collapse-output-transforms 1 --interpolation BSpline -v 1
-    echo "ANTs Registration finished"
-
-    # Warping atlases, deforming ROI
-    # Standardize CBF images to a common template
-    # Removed --use-BSpline flag because we do not want to deform the ROIs
-    # Schaefer 2018 atlas is the 100 parcels 17 networks version
-    ${ANTSPATH}/WarpImageMultiTransform 3 ${std}/batsasl/bats_cbf.nii.gz ${workdir}/w_batscbf.nii.gz -R ${workdir}/sub_av.nii.gz -i ${workdir}/ind2temp0GenericAffine.mat ${workdir}/ind2temp1InverseWarp.nii.gz
-    list=("arterial2" "cortical" "subcortical" "thalamus" "landau" "schaefer2018") ##list of ROIs
-
-    # Eroding some ROIs so that they are not touching the edges of the CBF map and not including incorrect CBF values
-    # deforming ROI
-    for str in "${list[@]}"
-    do
-        echo ${str}
-        touch ${stats}/tmp_${str}.txt
-        touch ${stats}/cbf_${str}.txt
-        touch ${stats}/${str}_vox.txt
-        echo "Printed ${stats}"
-        ${ANTSPATH}/WarpImageMultiTransform 3 ${std}/${str}.nii.gz ${workdir}/w_${str}.nii.gz -R ${workdir}/sub_av.nii.gz --use-NN -i ${workdir}/ind2temp0GenericAffine.mat ${workdir}/ind2temp1InverseWarp.nii.gz
-        fslmaths ${workdir}/w_${str}.nii.gz -mas ${workdir}/mask_ero.nii.gz ${workdir}/w_${str}_mas.nii.gz
-        fslstats -K ${workdir}/w_${str}_mas.nii.gz ${workdir}/cbf_mas.nii.gz -M -S > ${stats}/tmp_${str}.txt
-        fslstats -K ${workdir}/w_${str}_mas.nii.gz ${workdir}/cbf_mas.nii.gz -V > ${stats}/${str}_vox.txt
-        paste ${std}/${str}_label.txt -d ' ' ${stats}/tmp_${str}.txt ${stats}/${str}_vox.txt > ${stats}/cbf_${str}.txt #combine label with values
-    done
-
-    # Original main processing loop with missing label filter
-    for str in "${list[@]}"
-        do
-        input_cbf="${stats}/cbf_${str}.txt"
-        output_cbf="${stats}/formatted_cbf_${str}.txt"
-        temp_dir="/flywheel/v0/work/temp_$(date +%s)"
-        mkdir -p "$temp_dir"
-
-        # Create temporary file with updated header
-        temp_file="$temp_dir/tmp_cbf_${str}.txt"
-        echo "Region | Mean CBF | Standard Deviation | Voxels | Volume" > "$temp_file"
-
-         while IFS= read -r line; do
-            [[ -z "$line" ]] && continue  # Skip empty lines
-
-            # Extract numeric values
-            mean_cbf=$(echo "$line" | awk '{print $(NF-3)}')
-            std_dev=$(echo "$line" | awk '{print $(NF-2)}')
-            voxels=$(echo "$line" | awk '{print $(NF-1)}')
-            volume=$(echo "$line" | awk '{print $NF}')
-
-            # Extract region name
-            region=$(echo "$line" | awk '{
-                for (i=1; i<=NF-4; i++)
-                printf "%s ", $i;
-            }' | sed 's/[[:space:]]$//')
-
-            # Skip lines with 'missing label' or bad entries
-            [[ -z "$region" || "$region" == "0" || "$region" == *"missing label"* || "$voxels" < "10" ]] && continue
-
-            # Format numeric values
-            formatted_mean=$(printf "%.1f" "$mean_cbf")
-            formatted_std=$(printf "%.1f" "$std_dev")
-            formatted_voxels=$(printf "%.1f" "$voxels")
-            formatted_volume=$(printf "%.1f" "$volume")
-
-            echo "$region | $formatted_mean | $formatted_std | $formatted_voxels | $formatted_volume" >> "$temp_file"
-        done < "$input_cbf"
-
-        # Format final output
-        column -t -s '|' -o '|' "$temp_file" > "$output_cbf"
-        rm -rf "$temp_dir"
-    done
-
-    # Extract these regions to display as a general "AD" check
-    target_regions=(
+# Target regions for AD-related analysis
+readonly target_regions=(
     "Left_Hippocampus"
     "Right_Hippocampus"
     "Left_Putamen"
     "Right_Putamen"
     "Cingulate_Gyrus,_posterior_division"
     "Precuneous_Cortex"
-    # "Landau_metaROI"  # Added Landau region
-    )
+)
 
-    extracted_file="${stats}/extracted_regions_combined.txt"
+# ==============================================================================
+# METADATA EXTRACTION
+# ==============================================================================
+
+extract_metadata() {
+    log "Extracting metadata"
+    touch "${work_dir}/metadata.json"
+    python3 "${exe_dir}/flywheel_context.py" -dir "${work_dir}"
+
+    if [ ! -f "${work_dir}/metadata.json" ]; then
+        log_error "Failed to generate metadata file"
+    fi
+
+    metadata_file="${work_dir}/metadata.json"
+    log "Metadata file created at: $metadata_file"
+}
+
+# ==============================================================================
+# DATA PREPROCESSING
+# ==============================================================================
+
+preprocess_data() {
+    log "Starting data preprocessing"
+
+    # Detect input type and process accordingly
+    if [[ "$asl_zip" == *.nii.gz ]] || [[ "$asl_zip" == *.nii ]]; then
+        # NIfTI input - copy directly, skip dcm2niix
+        log "Detected NIfTI input for ASL - skipping dcm2niix"
+        nifti_input=true
+        cp "$asl_zip" "${asl_dcm_dir}/"
+        asl_file="${asl_dcm_dir}/$(basename "$asl_zip")"
+    elif file "$asl_zip" | grep -q 'Zip archive data'; then
+        # DICOM zip
+        unzip -d "$asl_dcm_dir" "$asl_zip"
+        dcm2niix -f %d -b y -o "${asl_dcm_dir}/" "$asl_dcm_dir"
+        nifti_input=false
+    else
+        die "ASL input must be a DICOM zip file or NIfTI file (.nii or .nii.gz)"
+    fi
+
+    # Process M0 input
+    if [[ "$m0_zip" == *.nii.gz ]] || [[ "$m0_zip" == *.nii ]]; then
+        # NIfTI input - copy directly, skip dcm2niix
+        log "Detected NIfTI input for M0 - skipping dcm2niix"
+        cp "$m0_zip" "${m0_dcm_dir}/"
+        m0_file="${m0_dcm_dir}/$(basename "$m0_zip")"
+    elif file "$m0_zip" | grep -q 'Zip archive data'; then
+        # DICOM zip
+        unzip -d "$m0_dcm_dir" "$m0_zip"
+        dcm2niix -f %d -b y -o "${m0_dcm_dir}/" "$m0_dcm_dir"
+    else
+        die "M0 input must be a DICOM zip file or NIfTI file (.nii or .nii.gz)"
+    fi
+
+    # For DICOM input, find the converted NIfTI files
+    if [ "$nifti_input" = false ]; then
+        # Dcm2niix doesn't always work first try, so check and redo if files aren't present
+        local attempt=1
+        local max_attempt=2
+
+        while (( attempt <= max_attempt )); do
+            log "Attempt $attempt of $max_attempt..."
+
+            asl_file=$(find "$asl_dcm_dir" -maxdepth 1 -type f -name "*ASL.nii")
+            m0_file=$(find "$m0_dcm_dir" -maxdepth 1 -type f -name "*M0.nii")
+
+            log "ASL file: $asl_file"
+            log "M0 file: $m0_file"
+
+            if [[ -n "$asl_file" && -n "$m0_file" ]]; then
+                log "Both files found: $asl_file and $m0_file"
+                break
+            else
+                if (( attempt < max_attempt )); then
+                    log "Files missing. Retrying..."
+                    for dir_name in ${asl_zip} ${m0_zip}; do
+                        dcm2niix -f %d -b y -o "${work_dir}/" "${dir_name}/"
+                    done
+                else
+                    die "Files still missing after $max_attempt attempts. Exiting."
+                fi
+            fi
+            (( attempt++ ))
+            sleep 5
+        done
+    else
+        log "NIfTI input detected"
+        log "ASL file: $asl_file"
+        log "M0 file: $m0_file"
+    fi
+}
+
+# ==============================================================================
+# PARAMETER EXTRACTION
+# ==============================================================================
+
+extract_parameters() {
+    log "Extracting acquisition parameters"
+
+    # Check if parameters were provided via command line or config
+    if is_valid_number "${ld_input:-}" && \
+       is_valid_number "${pld_input:-}" && \
+       is_valid_number "${nbs_input:-}" && \
+       is_valid_number "${m0scale_input:-}"; then
+        log "Using parameters from command line or config"
+        ld="$ld_input"
+        pld="$pld_input"
+        nbs="$nbs_input"
+        m0_scale="$m0scale_input"
+        log "ld: ${ld}"
+        log "pld: ${pld}"
+        log "nbs: ${nbs}"
+        log "m0_scale: ${m0_scale}"
+    elif [ "$nifti_input" = true ]; then
+        # NIfTI input requires manual parameters
+        die "NIfTI input requires manual parameters. Provide -l (LD), -p (PLD), -n (NBS), and m0_scale in config."
+    else
+        # Extract from DICOM header
+        log "Extracting parameters from DICOM files."
+        dcm_file=$(find "${m0_dcm_dir}" -type f ! -name "*.nii" ! -name "*.nii.gz" ! -name "*.json" | head -n 1)
+
+        if [ -z "$dcm_file" ]; then
+            die "No DICOM file found for parameter extraction!"
+        fi
+
+        log "$dcm_file"
+        ld=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[0\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
+        log "ld: ${ld}"
+        pld=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[1\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
+        log "pld: ${pld}"
+        nbs=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[11\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
+        log "nbs: ${nbs}"
+        m0_scale=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[20\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
+        log "m0_scale: ${m0_scale}"
+    fi
+
+    if [[ -z "$ld" || -z "$pld" || -z "$nbs" || -z "$m0_scale" ]]; then
+        die "One or more required variables (ld, pld, nbs, m0_scale) are unset or empty."
+    fi
+}
+
+# ==============================================================================
+# MOTION CORRECTION
+# ==============================================================================
+
+run_motion_correction() {
+    log "Running motion correction"
+
+    # Merge Data
+    fslmerge -t "${work_dir}/all_data.nii.gz" "$m0_file" "$asl_file"
+
+    # Motion correction
+    mcflirt -in "${work_dir}/all_data.nii.gz" -out "${work_dir}/mc.nii.gz"
+
+    # Split the data back up after motion correction
+    fslroi "${work_dir}/mc.nii.gz" "${work_dir}/m0_mc.nii.gz" 0 1
+    fslroi "${work_dir}/mc.nii.gz" "${work_dir}/m0_ir_mc.nii.gz" 0 2
+    fslroi "${work_dir}/mc.nii.gz" "${work_dir}/asl_mc.nii.gz" 2 -1
+}
+
+# ==============================================================================
+# SKULL STRIPPING
+# ==============================================================================
+
+skull_strip() {
+    log "Performing skull stripping"
+    "${FREESURFER_HOME}/bin/mri_synthstrip" -i "${work_dir}/m0_mc.nii.gz" -m "${work_dir}/mask.nii.gz"
+    fslmaths "${work_dir}/mask.nii.gz" -ero "${work_dir}/mask_ero.nii.gz"
+}
+
+# ==============================================================================
+# ASL SUBTRACTION
+# ==============================================================================
+
+run_asl_subtraction() {
+    log "Running ASL subtraction"
+
+    # If statement to check for nbs of 3 - this is from old data, should not come up for any protocol 2023 and on
+    if [ "$nbs" == 3 ]; then
+        asl_file --data="${work_dir}/asl_mc.nii.gz" --ntis=1 --iaf=ct --diff --out="${work_dir}/sub.nii.gz"
+        log "nbs is 3, switching label and control"
+    else
+        asl_file --data="${work_dir}/asl_mc.nii.gz" --ntis=1 --iaf=tc --diff --out="${work_dir}/sub.nii.gz"
+        log "nbs is greater than 3, no changes made to pipeline"
+    fi
+
+    fslmaths "${work_dir}/sub.nii.gz" -Tmean "${work_dir}/sub_av.nii.gz"
+}
+
+# ==============================================================================
+# CBF CALCULATION
+# ==============================================================================
+
+calculate_cbf() {
+    log "Calculating CBF"
+    python3 /flywheel/v0/workflows/cbf_calc.py \
+        -m0 "${work_dir}/m0_mc.nii.gz" \
+        -asl "${work_dir}/sub_av.nii.gz" \
+        -m "${work_dir}/mask.nii.gz" \
+        -ld "$ld" \
+        -pld "$pld" \
+        -nbs "$nbs" \
+        -scale "$m0_scale" \
+        -out "${work_dir}"
+
+    fslmaths "${work_dir}/cbf.nii.gz" -mas "${work_dir}/mask_ero.nii.gz" "${work_dir}/cbf_mas.nii.gz"
+}
+
+# ==============================================================================
+# T1 QUANTIFICATION CHECK
+# ==============================================================================
+
+check_qt1_capability() {
+    log "Checking T1 quantification capability"
+
+    sidecar_json="${asl_file%.nii*}.json"
+    qt1_capable=false
+
+    if [[ -f "$sidecar_json" ]]; then
+        while IFS= read -r s; do
+            # Rule 1 - exact Upenn research sequence
+            if [[ $s =~ %CustomerSeq%\\upenn_spiral_pcasl ]]; then
+                qt1_capable=true
+                break
+            fi
+            # Rule 2 - GE spiral Vnn (nn >= 23) *without* _Hwem
+            if [[ $s =~ %CustomerSeq%\\SPIRAL_V([0-9]{2})_GE ]]; then
+                ver=${BASH_REMATCH[1]}
+                (( 10#$ver >= 23 )) && [[ ! $s =~ _Hwem ]] && { qt1_capable=true; break; }
+            fi
+        done < <(jq -r '.. | strings' "$sidecar_json")
+    else
+        log "Warning: side-car JSON not found - falling back to filename test."
+    fi
+
+    if [ "$qt1_capable" = true ]; then
+        log "Version is greater than 22. Generating quantitative T1."
+        python3 /flywheel/v0/workflows/t1fit.py \
+            -m0_ir "${work_dir}/m0_ir_mc.nii.gz" \
+            -m "${work_dir}/mask.nii.gz" \
+            -out "${work_dir}" \
+            -stats "${stats_dir}"
+    else
+        log "Version is 22 or lower. Cannot generate quantitative T1."
+    fi
+}
+
+# ==============================================================================
+# OPTIONAL T1W REGISTRATION
+# ==============================================================================
+
+preprocess_t1w() {
+    log "Preprocessing T1w input"
+
+    # Detect input type and process accordingly
+    if [[ "$t1w_input" == *.nii.gz ]] || [[ "$t1w_input" == *.nii ]]; then
+        # NIfTI input - copy directly, skip dcm2niix
+        log "Detected NIfTI input for T1w - skipping dcm2niix"
+        cp "$t1w_input" "${t1w_dcm_dir}/"
+        t1w_file="${t1w_dcm_dir}/$(basename "$t1w_input")"
+    elif file "$t1w_input" | grep -q 'Zip archive data'; then
+        # DICOM zip - extract and convert
+        log "Detected DICOM zip for T1w - running dcm2niix"
+        unzip -d "$t1w_dcm_dir" "$t1w_input"
+        dcm2niix -f t1w -b y -o "${t1w_dcm_dir}/" "$t1w_dcm_dir"
+        t1w_file=$(find "$t1w_dcm_dir" -maxdepth 1 -type f -name "t1w.nii*" | head -n 1)
+        if [ -z "$t1w_file" ]; then
+            die "Failed to convert T1w DICOM to NIfTI"
+        fi
+    else
+        die "T1w input must be a DICOM zip file or NIfTI file (.nii or .nii.gz)"
+    fi
+
+    log "T1w file: $t1w_file"
+}
+
+run_t1w_registration() {
+    log "Running optional T1w registration"
+
+    "${exe_dir}/optional_regT1w.sh" \
+        -m "${work_dir}/m0_mc.nii.gz" \
+        -c "${work_dir}/cbf.nii.gz" \
+        -t "$t1w_file" \
+        -o "${work_dir}"
+
+    log "T1w registration completed"
+}
+
+# ==============================================================================
+# IMAGE REGISTRATION
+# ==============================================================================
+
+register_to_template() {
+    log "Registering to template space"
+
+    # Smoothing ASL image subject space, deforming images to match template
+    fslmaths "${work_dir}/sub_av.nii.gz" -s 1.5 -mas "${work_dir}/mask.nii.gz" "${work_dir}/s_asl.nii.gz"
+
+    "${ANTSPATH}/antsRegistration" \
+        --dimensionality 3 \
+        --transform "Affine[0.25]" \
+        --metric "MI[${std_dir}/batsasl/bats_asl_masked.nii.gz,${work_dir}/s_asl.nii.gz,1,32]" \
+        --convergence 100x20 \
+        --shrink-factors 4x1 \
+        --smoothing-sigmas 2x0mm \
+        --transform "SyN[0.1]" \
+        --metric "CC[${std_dir}/batsasl/bats_asl_masked.nii.gz,${work_dir}/s_asl.nii.gz,1,1]" \
+        --convergence 40x20 \
+        --shrink-factors 2x1 \
+        --smoothing-sigmas 2x0mm \
+        --output "[${work_dir}/ind2temp,${work_dir}/ind2temp_warped.nii.gz,${work_dir}/temp2ind_warped.nii.gz]" \
+        --collapse-output-transforms 1 \
+        --interpolation BSpline \
+        -v 1
+
+    log "ANTs Registration finished"
+
+    # Warping atlases, deforming ROI
+    "${ANTSPATH}/WarpImageMultiTransform" 3 \
+        "${std_dir}/batsasl/bats_cbf.nii.gz" \
+        "${work_dir}/w_batscbf.nii.gz" \
+        -R "${work_dir}/sub_av.nii.gz" \
+        -i "${work_dir}/ind2temp0GenericAffine.mat" \
+        "${work_dir}/ind2temp1InverseWarp.nii.gz"
+}
+
+# ==============================================================================
+# ROI ANALYSIS
+# ==============================================================================
+
+process_roi() {
+    local roi="$1"
+    log "Processing ROI: ${roi}"
+
+    touch "${stats_dir}/tmp_${roi}.txt"
+    touch "${stats_dir}/cbf_${roi}.txt"
+    touch "${stats_dir}/${roi}_vox.txt"
+    log "Printed ${stats_dir}"
+
+    "${ANTSPATH}/WarpImageMultiTransform" 3 \
+        "${std_dir}/${roi}.nii.gz" \
+        "${work_dir}/w_${roi}.nii.gz" \
+        -R "${work_dir}/sub_av.nii.gz" \
+        --use-NN \
+        -i "${work_dir}/ind2temp0GenericAffine.mat" \
+        "${work_dir}/ind2temp1InverseWarp.nii.gz"
+
+    fslmaths "${work_dir}/w_${roi}.nii.gz" -mas "${work_dir}/mask_ero.nii.gz" "${work_dir}/w_${roi}_mas.nii.gz"
+    fslstats -K "${work_dir}/w_${roi}_mas.nii.gz" "${work_dir}/cbf_mas.nii.gz" -M -S > "${stats_dir}/tmp_${roi}.txt"
+    fslstats -K "${work_dir}/w_${roi}_mas.nii.gz" "${work_dir}/cbf_mas.nii.gz" -V > "${stats_dir}/${roi}_vox.txt"
+    paste "${std_dir}/${roi}_label.txt" -d ' ' "${stats_dir}/tmp_${roi}.txt" "${stats_dir}/${roi}_vox.txt" > "${stats_dir}/cbf_${roi}.txt"
+}
+
+format_roi_stats() {
+    local roi="$1"
+    local input_cbf="${stats_dir}/cbf_${roi}.txt"
+    local output_cbf="${stats_dir}/formatted_cbf_${roi}.txt"
+    local temp_dir="/flywheel/v0/work/temp_$(date +%s)"
+    mkdir -p "$temp_dir"
+
+    local temp_file="$temp_dir/tmp_cbf_${roi}.txt"
+    echo "Region | Mean CBF | Standard Deviation | Voxels | Volume" > "$temp_file"
+
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+
+        local mean_cbf std_dev voxels volume region
+        mean_cbf=$(echo "$line" | awk '{print $(NF-3)}')
+        std_dev=$(echo "$line" | awk '{print $(NF-2)}')
+        voxels=$(echo "$line" | awk '{print $(NF-1)}')
+        volume=$(echo "$line" | awk '{print $NF}')
+
+        region=$(echo "$line" | awk '{
+            for (i=1; i<=NF-4; i++)
+            printf "%s ", $i;
+        }' | sed 's/[[:space:]]$//')
+
+        # Skip lines with 'missing label' or bad entries
+        [[ -z "$region" || "$region" == "0" || "$region" == *"missing label"* || "$voxels" < "10" ]] && continue
+
+        formatted_mean=$(printf "%.1f" "$mean_cbf")
+        formatted_std=$(printf "%.1f" "$std_dev")
+        formatted_voxels=$(printf "%.1f" "$voxels")
+        formatted_volume=$(printf "%.1f" "$volume")
+
+        echo "$region | $formatted_mean | $formatted_std | $formatted_voxels | $formatted_volume" >> "$temp_file"
+    done < "$input_cbf"
+
+    column -t -s '|' -o '|' "$temp_file" > "$output_cbf"
+    rm -rf "$temp_dir"
+}
+
+run_roi_analysis() {
+    log "Running ROI analysis"
+
+    for roi in "${roi_list[@]}"; do
+        process_roi "$roi"
+    done
+
+    for roi in "${roi_list[@]}"; do
+        format_roi_stats "$roi"
+    done
+}
+
+# ==============================================================================
+# EXTRACT AD-RELATED REGIONS
+# ==============================================================================
+
+extract_ad_regions() {
+    log "Extracting AD-related regions"
+
+    local extracted_file="${stats_dir}/extracted_regions_combined.txt"
     echo "Region | Mean CBF | Standard Deviation | Voxels | Volume" > "$extracted_file"
 
-    # Process only the three specified formatted files
     for type in cortical subcortical landau; do
-        source_file="${stats}/formatted_cbf_${type}.txt"
-
+        local source_file="${stats_dir}/formatted_cbf_${type}.txt"
         [[ -f "$source_file" ]] || continue
 
         while IFS= read -r line; do
-            # Skip header line and empty lines
             [[ "$line" == "Region |"* ]] || [[ -z "$line" ]] && continue
 
+            local region
             region=$(echo "$line" | awk -F '|' '{print $1}' | xargs)
 
             for target in "${target_regions[@]}"; do
                 if [[ "$region" == "$target" ]]; then
-                echo "$line" >> "$extracted_file"
+                    echo "$line" >> "$extracted_file"
                 fi
             done
         done < "$source_file"
     done
+}
 
-    # Calculate a weighted rCBF value
-    cortical="${stats}/formatted_cbf_cortical.txt"
-    subcortical="${stats}/formatted_cbf_subcortical.txt"
-    landau="${stats}/formatted_cbf_landau.txt"
+# ==============================================================================
+# WEIGHTED rCBF CALCULATIONS
+# ==============================================================================
+
+calculate_weighted_rcbf() {
+    log "Calculating weighted rCBF values"
+
+    local cortical="${stats_dir}/formatted_cbf_cortical.txt"
+    local subcortical="${stats_dir}/formatted_cbf_subcortical.txt"
+    local landau="${stats_dir}/formatted_cbf_landau.txt"
 
     pcc=$(grep "Cingulate_Gyrus,_posterior_division" "$cortical" | awk -F '|' '{print $2}' | xargs)
     pcc_voxel=$(grep "Cingulate_Gyrus,_posterior_division" "$cortical" | awk -F '|' '{print $5}' | xargs)
@@ -423,7 +630,8 @@ else
 
     # Whole brain
     whole_brain_weighted=$(echo "scale=4; ($grey_left * $grey_left_vox + $grey_right * $grey_right_vox + $white_left * $white_left_vox + $white_right * $white_right_vox) / ($grey_left_vox + $grey_right_vox + $white_left_vox + $white_right_vox)" | bc -l)
-    echo $whole_brain_weighted
+    log "Whole brain weighted CBF: $whole_brain_weighted"
+
     # Left and right putamen
     putamen_weighted=$(echo "scale=4; ($putamen_left * $putamen_left_vox + $putamen_right * $putamen_right_vox) / ($putamen_left_vox + $putamen_right_vox)" | bc -l)
 
@@ -434,125 +642,257 @@ else
     hippocampus_weighted=$(echo "scale=4; ($hipp_left * $hipp_left_voxel + $hipp_right * $hipp_right_voxel) / ($hipp_left_voxel + $hipp_right_voxel)" | bc -l)
 
     # Clear or create the output file
-    weighted_rcbf="${stats}/weighted_rcbf.txt"
-    : > $weighted_rcbf
+    local weighted_rcbf="${stats_dir}/weighted_rcbf.txt"
+    : > "$weighted_rcbf"
 
-    # Overwrite or create the weighted_rCBF file in the same format as formatted_cbf_*.txt
-    echo "Region | CBF | Voxels" > $weighted_rcbf
+    echo "Region | CBF | Voxels" > "$weighted_rcbf"
 
     # Whole brain
     if [[ -n "$whole_brain_weighted" && "$whole_brain_weighted" =~ ^[0-9.]+$ ]]; then
         whole_brain_vox=$(echo "scale=4; ($grey_left_vox + $grey_right_vox + $white_left_vox + $white_right_vox)" | bc -l)
-        echo "Whole brain | $whole_brain_weighted | $whole_brain_vox" >> $weighted_rcbf
+        echo "Whole brain | $whole_brain_weighted | $whole_brain_vox" >> "$weighted_rcbf"
     else
-        echo "Whole brain CBF value is not a number"
+        log "Whole brain CBF value is not a number"
     fi
 
     # Grey Matter
     if [[ -n "$grey_matter_weighted" && "$grey_matter_weighted" =~ ^[0-9.]+$ ]]; then
         grey_matter_vox=$(echo "$grey_right_vox + $grey_left_vox" | bc -l)
-        echo "Grey_Matter L+R | $grey_matter_weighted | $grey_matter_vox" >> $weighted_rcbf
+        echo "Grey_Matter L+R | $grey_matter_weighted | $grey_matter_vox" >> "$weighted_rcbf"
     else
-        echo "Grey_Matter_L+R value is not a number"
+        log "Grey_Matter_L+R value is not a number"
     fi
 
     # White Matter
     if [[ -n "$white_matter_weighted" && "$white_matter_weighted" =~ ^[0-9.]+$ ]]; then
         white_matter_vox=$(echo "$white_right_vox + $white_right_vox" | bc -l)
-        echo "White_Matter L+R | $white_matter_weighted | $white_matter_vox" >> $weighted_rcbf
+        echo "White_Matter L+R | $white_matter_weighted | $white_matter_vox" >> "$weighted_rcbf"
     else
-        echo "White_Matter_L+R value is not a number"
+        log "White_Matter_L+R value is not a number"
     fi
 
     # PCC+Precuneus row
     if [[ -n "$pcc_precuneus_weighted" && "$pcc_precuneus_weighted" =~ ^[0-9.]+$ ]]; then
         pcc_precuneus_vox=$(echo "$pcc_voxel + $precuneus_voxel" | bc -l)
-        echo "PCC+Precuneus | $pcc_precuneus_weighted | $pcc_precuneus_vox" >> $weighted_rcbf
+        echo "PCC+Precuneus | $pcc_precuneus_weighted | $pcc_precuneus_vox" >> "$weighted_rcbf"
     else
-        echo "PCC+Precuneus value is not a number"
+        log "PCC+Precuneus value is not a number"
     fi
 
     # Hippocampus row
     if [[ -n "$hippocampus_weighted" && "$hippocampus_weighted" =~ ^[0-9.]+$ ]]; then
         hipp_vox=$(echo "$hipp_right_voxel + $hipp_left_voxel" | bc -l)
-        echo "Hippocampus L+R | $hippocampus_weighted | $hipp_vox" >> $weighted_rcbf
+        echo "Hippocampus L+R | $hippocampus_weighted | $hipp_vox" >> "$weighted_rcbf"
     else
-        echo "Hippocampus_L+R value is not a number"
+        log "Hippocampus_L+R value is not a number"
     fi
 
-    cat $weighted_rcbf
+    cat "$weighted_rcbf"
 
     # Calculate reference CBF values
-    wholebrain_cbf=$(sed -n 's/[^0-9]*\([0-9]\+\).*/\1/p; q' ${stats}/cbf_wholebrain.txt)
+    wholebrain_cbf=$(sed -n 's/[^0-9]*\([0-9]\+\).*/\1/p; q' "${stats_dir}/cbf_wholebrain.txt")
 
     # Add ratio columns to extracted file
-    temp_file="${stats}/temp_ratio_calc.txt"
+    local temp_file="${stats_dir}/temp_ratio_calc.txt"
     awk -F '|' -v put_cbf="$putamen_weighted" '
     BEGIN {
         OFS = " | "
         print "Region | Mean | rCBF | Voxels"
     }
     {
-        # Skip empty lines
         if (NF < 3 || $0 ~ /^Region/) next
-    
-        # Convert to numbers (handles any whitespace)
+
         mean = $2 + 0
         voxels = $3 + 0
-    
-        # Calculate rCBF putamen ratio
+
         rCBF = (mean != 0) ? mean / put_cbf : "NA"
-    
+
         printf "%s | %.0f | %.1f | %.0f\n", \
             $1, mean, rCBF, voxels
     }' "$weighted_rcbf" | column -t -s '|' -o '|' > "$temp_file"
 
-    weighted_table="${stats}/weighted_table.txt"
+    local weighted_table="${stats_dir}/weighted_table.txt"
     mv "$temp_file" "$weighted_table"
+}
+
+# ==============================================================================
+# POST-PROCESSING
+# ==============================================================================
+
+run_post_processing() {
+    log "Running post-processing"
 
     # Smoothing the deformation field of images obtained previously
-    fslmaths ${workdir}/ind2temp1Warp.nii.gz -s 5 ${workdir}/swarp.nii.gz
-    ${ANTSPATH}/WarpImageMultiTransform 3 ${workdir}/sub_av.nii.gz ${workdir}/s_ind2temp_warped.nii.gz -R ${workdir}/ind2temp_warped.nii.gz --use-BSpline ${workdir}/swarp.nii.gz ${workdir}/ind2temp0GenericAffine.mat
-    ${ANTSPATH}/WarpImageMultiTransform 3 ${workdir}/cbf.nii.gz ${workdir}/wcbf.nii.gz -R ${workdir}/ind2temp_warped.nii.gz --use-BSpline ${workdir}/swarp.nii.gz ${workdir}/ind2temp0GenericAffine.mat
-    #wt1: t1 relaxation time. common space. 
+    fslmaths "${work_dir}/ind2temp1Warp.nii.gz" -s 5 "${work_dir}/swarp.nii.gz"
 
-    ### tSNR calculation
-    fslmaths ${workdir}/sub.nii.gz -Tmean ${workdir}/sub_mean.nii.gz
-    fslmaths ${workdir}/sub.nii.gz -Tstd ${workdir}/sub_std.nii.gz
-    fslmaths ${workdir}/sub_mean.nii.gz -div ${workdir}/sub_std.nii.gz ${workdir}/tSNR_map.nii.gz
+    "${ANTSPATH}/WarpImageMultiTransform" 3 \
+        "${work_dir}/sub_av.nii.gz" \
+        "${work_dir}/s_ind2temp_warped.nii.gz" \
+        -R "${work_dir}/ind2temp_warped.nii.gz" \
+        --use-BSpline \
+        "${work_dir}/swarp.nii.gz" \
+        "${work_dir}/ind2temp0GenericAffine.mat"
 
-    # New list of ROIs as we do not want to include the thalamus in the PDF output
-    new_list=("arterial2" "cortical" "subcortical" "schaefer2018") ##list of ROIs - "landau" removed
+    "${ANTSPATH}/WarpImageMultiTransform" 3 \
+        "${work_dir}/cbf.nii.gz" \
+        "${work_dir}/wcbf.nii.gz" \
+        -R "${work_dir}/ind2temp_warped.nii.gz" \
+        --use-BSpline \
+        "${work_dir}/swarp.nii.gz" \
+        "${work_dir}/ind2temp0GenericAffine.mat"
 
-    # Smoothing for viz
-    ## Upsampling to 1mm and then smoothing to 2 voxels for nicer viz
-    flirt -in ${workdir}/cbf.nii.gz -ref ${workdir}/cbf.nii.gz -applyisoxfm 1.0 -nosearch -out ${workdir}/cbf_1mm.nii.gz -interp spline
-    flirt -in ${workdir}/mask.nii.gz -ref ${workdir}/mask.nii.gz -applyisoxfm 1.0 -nosearch -out ${workdir}/mask_1mm.nii.gz
-    fslmaths ${workdir}/cbf_1mm.nii.gz -s 2 ${workdir}/s_cbf_1mm.nii.gz
- 
-    ### Visualizations
-    # Check if vnumber is numeric, default to 0 or exit if not
+    # tSNR calculation
+    fslmaths "${work_dir}/sub.nii.gz" -Tmean "${work_dir}/sub_mean.nii.gz"
+    fslmaths "${work_dir}/sub.nii.gz" -Tstd "${work_dir}/sub_std.nii.gz"
+    fslmaths "${work_dir}/sub_mean.nii.gz" -div "${work_dir}/sub_std.nii.gz" "${work_dir}/tSNR_map.nii.gz"
+}
+
+# ==============================================================================
+# VISUALIZATION
+# ==============================================================================
+
+create_visualizations() {
+    log "Creating visualizations"
+
+    # Upsampling to 1mm and then smoothing to 2 voxels for nicer viz
+    flirt -in "${work_dir}/cbf.nii.gz" -ref "${work_dir}/cbf.nii.gz" \
+        -applyisoxfm 1.0 -nosearch -out "${work_dir}/cbf_1mm.nii.gz" -interp spline
+    flirt -in "${work_dir}/mask.nii.gz" -ref "${work_dir}/mask.nii.gz" \
+        -applyisoxfm 1.0 -nosearch -out "${work_dir}/mask_1mm.nii.gz"
+    fslmaths "${work_dir}/cbf_1mm.nii.gz" -s 2 "${work_dir}/s_cbf_1mm.nii.gz"
+
     if [ "$qt1_capable" = true ]; then
-        echo "Version is greater than 22. Generating viz with quantitative T1."
-        ${ANTSPATH}/WarpImageMultiTransform 3 ${workdir}/t1.nii.gz ${workdir}/wt1.nii.gz -R ${workdir}/ind2temp_warped.nii.gz --use-BSpline ${workdir}/swarp.nii.gz ${workdir}/ind2temp0GenericAffine.mat
-        python3 /flywheel/v0/workflows/viz.py -cbf ${workdir}/s_cbf_1mm.nii.gz -t1 ${workdir}/t1.nii.gz -out ${viz}/ -seg_folder ${workdir}/ -seg ${new_list[@]} -mask ${workdir}/mask_1mm.nii.gz
-    ### Create PDF file and output data into it for easy viewing
-        python3 /flywheel/v0/workflows/pdf.py -viz ${viz} -stats ${stats}/ -out ${workdir}/ -seg_folder ${workdir}/ -seg ${new_list[@]}
+        log "Version is greater than 22. Generating viz with quantitative T1."
+        "${ANTSPATH}/WarpImageMultiTransform" 3 \
+            "${work_dir}/t1.nii.gz" \
+            "${work_dir}/wt1.nii.gz" \
+            -R "${work_dir}/ind2temp_warped.nii.gz" \
+            --use-BSpline \
+            "${work_dir}/swarp.nii.gz" \
+            "${work_dir}/ind2temp0GenericAffine.mat"
+
+        python3 /flywheel/v0/workflows/viz.py \
+            -cbf "${work_dir}/s_cbf_1mm.nii.gz" \
+            -t1 "${work_dir}/t1.nii.gz" \
+            -out "${viz_dir}/" \
+            -seg_folder "${work_dir}/" \
+            -seg "${viz_roi_list[@]}" \
+            -mask "${work_dir}/mask_1mm.nii.gz"
     else
-        echo "Version is 22 or lower. Cannot generate viz with quantitative T1."
-        python3 /flywheel/v0/workflows/not1_viz.py -cbf ${workdir}/s_cbf_1mm.nii.gz -out ${viz}/ -seg_folder ${workdir}/ -seg ${new_list[@]} -mask ${workdir}/mask_1mm.nii.gz
-    ### Create PDF file and output data into it for easy viewing
-        python3 /flywheel/v0/workflows/not1_pdf.py -viz ${viz} -stats ${stats}/ -out ${workdir}/ -seg_folder ${workdir}/ -seg ${new_list[@]}
+        log "Version is 22 or lower. Cannot generate viz with quantitative T1."
+        python3 /flywheel/v0/workflows/not1_viz.py \
+            -cbf "${work_dir}/s_cbf_1mm.nii.gz" \
+            -out "${viz_dir}/" \
+            -seg_folder "${work_dir}/" \
+            -seg "${viz_roi_list[@]}" \
+            -mask "${work_dir}/mask_1mm.nii.gz"
+    fi
+}
+
+# ==============================================================================
+# PDF GENERATION
+# ==============================================================================
+
+generate_reports() {
+    log "Generating PDF reports"
+
+    if [ "$qt1_capable" = true ]; then
+        python3 /flywheel/v0/workflows/pdf.py \
+            -viz "${viz_dir}" \
+            -stats "${stats_dir}/" \
+            -out "${work_dir}/" \
+            -seg_folder "${work_dir}/" \
+            -seg "${viz_roi_list[@]}"
+    else
+        python3 /flywheel/v0/workflows/not1_pdf.py \
+            -viz "${viz_dir}" \
+            -stats "${stats_dir}/" \
+            -out "${work_dir}/" \
+            -seg_folder "${work_dir}/" \
+            -seg "${viz_roi_list[@]}"
     fi
 
-    python3 /flywheel/v0/workflows/qc.py -viz ${viz} -out ${workdir} -seg_folder ${workdir}/ -seg ${new_list[@]}
+    python3 /flywheel/v0/workflows/qc.py \
+        -viz "${viz_dir}" \
+        -out "${work_dir}" \
+        -seg_folder "${work_dir}/" \
+        -seg "${viz_roi_list[@]}"
+}
 
-    ## Move all files we want easy access to into the output directory
-    find ${workdir} -maxdepth 1 \( -name "cbf.nii.gz" -o -name "viz" -o -name "stats" -o -name "t1.nii.gz" -o -name "tSNR_map.nii.gz" -o -name "output.pdf" -o -name "qc.pdf" \) -print0 | xargs -0 -I {} mv {} ${export_dir}/
-    mv ${export_dir}/stats/tmp* ${workdir}/ 
+# ==============================================================================
+# OUTPUT PACKAGING
+# ==============================================================================
 
-    ## Zip the output directory for easy download
-    ## Also zip work dir so people can look at the intermediate data to troubleshoot
-    zip -q -r ${export_dir}/final_output.zip ${export_dir}
-    zip -q -r ${export_dir}/work_dir.zip ${workdir}
+package_outputs() {
+    log "Packaging outputs"
+
+    # Move all files we want easy access to into the output directory
+    find "${work_dir}" -maxdepth 1 \
+        \( -name "cbf.nii.gz" -o -name "viz" -o -name "stats" -o -name "t1.nii.gz" -o -name "tSNR_map.nii.gz" -o -name "output.pdf" -o -name "qc.pdf" \) \
+        -print0 | xargs -0 -I {} mv {} "${export_dir}/"
+
+    mv "${export_dir}/stats/tmp"* "${work_dir}/" 2>/dev/null || true
+
+    # Copy T1w registered outputs if T1w registration was run
+    if [ "$run_t1w_reg" = "true" ]; then
+        # Copy the T1w file to output directory
+        cp "$t1w_file" "${export_dir}/t1w_anat.nii.gz" 2>/dev/null || true
+        # Copy any registered outputs from the registration script
+        find "${work_dir}" -maxdepth 1 -name "*_reg_t1w*" -print0 | xargs -0 -I {} cp {} "${export_dir}/" 2>/dev/null || true
+    fi
+
+    # Get subject ID for file naming
+    local subject_id
+    subject_id=$(grep "^Subject:" "${work_dir}/metadata.json" | cut -d' ' -f2- || echo "")
+
+    if [ -z "$subject_id" ]; then
+        log "Subject ID not found, using generic names"
+        zip -q -r "${export_dir}/final_output.zip" "${export_dir}"
+        zip -q -r "${export_dir}/work_dir.zip" "${work_dir}"
+    else
+        log "Subject ID: $subject_id"
+        mv "${export_dir}/cbf.nii.gz" "${export_dir}/${subject_id}_cbf.nii.gz" 2>/dev/null || true
+        mv "${export_dir}/output.pdf" "${export_dir}/${subject_id}_output.pdf" 2>/dev/null || true
+        mv "${export_dir}/qc.pdf" "${export_dir}/${subject_id}_qc.pdf" 2>/dev/null || true
+        mv "${export_dir}/t1.nii.gz" "${export_dir}/${subject_id}_t1.nii.gz" 2>/dev/null || true
+        mv "${export_dir}/tSNR_map.nii.gz" "${export_dir}/${subject_id}_tSNR_map.nii.gz" 2>/dev/null || true
+        mv "${export_dir}/t1w_anat.nii.gz" "${export_dir}/${subject_id}_t1w_anat.nii.gz" 2>/dev/null || true
+        zip -q -r "${export_dir}/${subject_id}_final_output.zip" "${export_dir}"
+        zip -q -r "${export_dir}/${subject_id}_work_dir.zip" "${work_dir}"
+    fi
+}
+
+# ==============================================================================
+# MAIN PIPELINE
+# ==============================================================================
+
+log "Starting ASLscp pipeline"
+
+extract_metadata
+preprocess_data
+extract_parameters
+run_motion_correction
+skull_strip
+run_asl_subtraction
+calculate_cbf
+check_qt1_capability
+
+# Optional T1w registration
+if [ "$run_t1w_reg" = "true" ]; then
+    preprocess_t1w
+    run_t1w_registration
 fi
+
+if [ "$skip_extended" != "true" ]; then
+    register_to_template
+    run_roi_analysis
+    extract_ad_regions
+    calculate_weighted_rcbf
+    run_post_processing
+    create_visualizations
+    generate_reports
+fi
+
+package_outputs
+
+log "Pipeline completed successfully"
