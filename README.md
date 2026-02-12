@@ -61,7 +61,7 @@ These parameters can be provided via Flywheel config, command line flags, or wil
 | `ld` | Labeling duration (microseconds) | `-l` | Extracted from DICOM header |
 | `pld` | Post-labeling delay (microseconds) | `-p` | Extracted from DICOM header |
 | `nbs` | Number of background suppressions | `-n` | Extracted from DICOM header. Set to 1 if none. |
-| `m0_scale` | M0 scaling factor | - | Extracted from DICOM header |
+| `m0_scale` | M0 scaling factor | `no flag` | Extracted from DICOM header |
 | `skip_extended` | Skip registration, atlas extraction, and PDF generation | `-e` | Default: false. When true, only outputs CBF map. |
 | `run_t1w_reg` | Register CBF map to provided T1w image. | `-r` | Default: false When true, registration of CBF map to T1w will be run. |
 
