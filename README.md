@@ -18,15 +18,6 @@ This pipeline processes **Siemens 3D pCASL data** and computes cerebral blood fl
 8. **ROI-based analysis** with multiple brain atlases for Alzheimer's specific regions of interest
 9. **PDF report generation** with QC images and regional CBF values
 
-### Key Features
-
-- Automatic extraction of acquisition parameters from DICOM headers
-- Registration of standard atlases (cortical, subcortical, thalamus, Schaefer 2018, Landau metaROI)
-- Extraction of mean CBF in Alzheimer's Disease-relevant regions
-- Calculation of relative CBF (rCBF) normalized to putamen
-- Weighted CBF calculations for composite regions (whole brain, grey matter, white matter)
-- PDF output with QC visualizations and tabular results
-
 ### CBF Quantification Model
 
 CBF is calculated using the standard kinetic model for pCASL as described in the ASL White Paper (Alsop et al., 2015):
@@ -57,8 +48,9 @@ CBF is output in units of mL/100g/min.
 
 | Input | Description | Required |
 |-------|-------------|----------|
-| `dicom_asl` | ASL timeseries data (DICOM zip or NIfTI file) | Yes |
-| `dicom_m0` | M0 calibration image (DICOM zip or NIfTI file) | Yes |
+| `asl` | ASL timeseries data (DICOM zip or NIfTI file) | Yes |
+| `m0` | M0 calibration image (DICOM zip or NIfTI file) | Yes |
+| `t1w` | T1w image (DICOM zip or NIfTI file) | No |
 
 ## Configuration Parameters
 
@@ -71,6 +63,7 @@ These parameters can be provided via Flywheel config, command line flags, or wil
 | `nbs` | Number of background suppressions | `-n` | Extracted from DICOM header. Set to 1 if none. |
 | `m0_scale` | M0 scaling factor | - | Extracted from DICOM header |
 | `skip_extended` | Skip registration, atlas extraction, and PDF generation | `-e` | Default: false. When true, only outputs CBF map. |
+| `run_t1w_reg` | Register CBF map to provided T1w image. | `-r` | Default: false When true, registration of CBF map to T1w will be run. |
 
 If your sequence has not come from a modern Penn Medicine ASL sequence, you will need to provide the labeling delay, post-labeling delay and number of background suppressions via command line flags or Flywheel config. The `m0_scale` variable should not change, as all Siemens data is on a scale of 10. If your data does not include background suppression, please set nbs = 1.
 
@@ -114,8 +107,8 @@ docker run -v /path/to/input:/flywheel/v0/input \
            kjobson/aslscp:latest \
            -a /flywheel/v0/input/asl_dicom.zip \
            -m /flywheel/v0/input/m0_dicom.zip \
-           -l 1800000 \
-           -p 2000000 \
+           -l 3000000 \
+           -p 2025000 \
            -n 4
 ```
 
@@ -129,8 +122,8 @@ docker run -v /path/to/input:/flywheel/v0/input \
            kjobson/aslscp:latest \
            -a /flywheel/v0/input/asl.nii.gz \
            -m /flywheel/v0/input/m0.nii.gz \
-           -l 1800000 \
-           -p 2000000 \
+           -l 3000000 \
+           -p 2025000 \
            -n 4
 ```
 
@@ -153,11 +146,12 @@ docker run -v /path/to/input:/flywheel/v0/input \
 |--------|-------------|
 | `-a` | Path to ASL DICOM zip or NIfTI file |
 | `-m` | Path to M0 DICOM zip or NIfTI file |
-| `-c` | Path to config.json file |
+| `-t` | Path to T1w xip or NIfTI file. |
 | `-l` | Labeling duration (microseconds) |
 | `-p` | Post-labeling delay (microseconds) |
 | `-n` | Number of background suppressions |
 | `-e` | Skip extended analysis (registration, atlas extraction, PDF) |
+| `-r` | Register CBF map to provided T1w image |
 | `-s` | Subject ID |
 
 The config JSON file directly relates to Flywheel - it is not necessary for almost anything if this is being run locally.

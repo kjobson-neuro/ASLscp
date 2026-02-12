@@ -14,9 +14,9 @@ set -euo pipefail
 # ==============================================================================
 
 script_name=$(basename "$0")
-syntax="${script_name} [-a ASL input][-m M0 input][-s SubjectID][-l LD][-p PLD][-n NBS][-t T1w][-e]"
+syntax="${script_name} [-a ASL input][-m M0 input][-s SubjectID][-l LD][-p PLD][-n NBS][-t T1w][-e][-r]"
 
-while getopts "a:c:l:m:n:p:s:t:e" arg; do
+while getopts "a:c:l:m:n:p:s:t:er" arg; do
     case "$arg" in
         a) opt_a="$OPTARG" ;;
         c) opt_c="$OPTARG" ;;
@@ -25,6 +25,7 @@ while getopts "a:c:l:m:n:p:s:t:e" arg; do
         m) opt_m="$OPTARG" ;;
         n) opt_n="$OPTARG" ;;
         p) opt_p="$OPTARG" ;;
+        r) opt_r=1 ;;
         s) opt_s="$OPTARG" ;;
         t) opt_t="$OPTARG" ;;
         *) echo "Usage: $syntax" >&2; exit 1 ;;
@@ -74,7 +75,11 @@ else
 fi
 
 # Optional T1w registration (boolean config option)
-run_t1w_reg=$(jq -r '.config.run_t1w_reg // false' "$config_json_file" 2>/dev/null || echo "false")
+if [ -n "${opt_r:-}" ]; then
+    run_t1w_reg="true"
+else
+    run_t1w_reg=$(jq -r '.config.run_t1w_reg // false' "$config_json_file" 2>/dev/null || echo "false")
+fi
 
 
 # ==============================================================================
