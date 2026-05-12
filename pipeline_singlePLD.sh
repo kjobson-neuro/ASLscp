@@ -7,20 +7,19 @@
 # Processes Siemens and GE ASL data for CBF calculation
 #
 
-set -euo pipefail
-
 # ==============================================================================
 # INPUT VARIABLES
 # ==============================================================================
 
 script_name=$(basename "$0")
-syntax="${script_name} [-a ASL input][-m M0 input][-s SubjectID][-l LD][-p PLD][-n NBS][-t T1w][-e][-r]"
+syntax="${script_name} [-a ASL input][-m M0 input][-s SubjectID][-l LD][-p PLD][-n NBS][-k M0_SCALE][-t T1w][-e][-r]"
 
-while getopts "a:c:l:m:n:p:s:t:er" arg; do
+while getopts "a:c:k:l:m:n:p:s:t:er" arg; do
     case "$arg" in
         a) opt_a="$OPTARG" ;;
         c) opt_c="$OPTARG" ;;
         e) opt_e=1 ;;
+        k) opt_k="$OPTARG" ;;
         l) opt_l="$OPTARG" ;;
         m) opt_m="$OPTARG" ;;
         n) opt_n="$OPTARG" ;;
@@ -65,21 +64,27 @@ fi
 ld_input="${opt_l:-$(jq -r '.config.ld // empty' "$config_json_file")}"
 pld_input="${opt_p:-$(jq -r '.config.pld // empty' "$config_json_file")}"
 nbs_input="${opt_n:-$(jq -r '.config.nbs // empty' "$config_json_file")}"
-m0scale_input="$(jq -r '.config.m0_scale // empty' "$config_json_file")"
+m0scale_input="${opt_k:-$(jq -r '.config.m0_scale // empty' "$config_json_file")}"
 
 # Skip extended analysis flag (registration, atlas, PDF)
 if [ -n "${opt_e:-}" ]; then
     skip_extended="true"
 else
-    skip_extended=$(jq -r '.config.skip_extended // false' "$config_json_file" 2>/dev/null || echo "false")
+    skip_extended=$(jq -r '.config.skip_extended // false' "$config_json_file" || echo "false")
 fi
 
 # Optional T1w registration (boolean config option)
 if [ -n "${opt_r:-}" ]; then
     run_t1w_reg="true"
 else
-    run_t1w_reg=$(jq -r '.config.run_t1w_reg // false' "$config_json_file" 2>/dev/null || echo "false")
+    run_t1w_reg=$(jq -r '.config.run_t1w_reg // false' "$config_json_file" || echo "false")
 fi
+
+# Subject ID from config
+subject_id_input=$(jq -r '.config.subject_id // empty' "$config_json_file" || echo "")
+
+# BIDS output option
+bids_output=$(jq -r '.config.bids_output // false' "$config_json_file" || echo "false")
 
 
 # ==============================================================================
@@ -138,6 +143,163 @@ die() {
 
 is_valid_number() {
     [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]
+}
+
+# ==============================================================================
+# BIDS FUNCTIONS
+# ==============================================================================
+
+# Detect if input filename is BIDS-formatted and extract subject/session labels
+parse_bids_filename() {
+    local filename="$1"
+    local basename
+    basename=$(basename "$filename")
+
+    # Reset BIDS variables
+    bids_subject=""
+    bids_session=""
+    is_bids_input=false
+
+    # Check for BIDS pattern: sub-<label>[_ses-<label>]_*
+    if [[ "$basename" =~ ^sub-([a-zA-Z0-9]+) ]]; then
+        bids_subject="${BASH_REMATCH[1]}"
+        is_bids_input=true
+        log "Detected BIDS subject label: $bids_subject"
+
+        # Check for session label
+        if [[ "$basename" =~ _ses-([a-zA-Z0-9]+) ]]; then
+            bids_session="${BASH_REMATCH[1]}"
+            log "Detected BIDS session label: $bids_session"
+        fi
+    fi
+}
+
+# Validate BIDS requirements
+validate_bids_config() {
+    if [ "$bids_output" = "true" ]; then
+        log "BIDS output enabled"
+
+        # Parse input filename for BIDS info
+        parse_bids_filename "$asl_zip"
+
+        # Determine subject ID: BIDS input > config > Flywheel metadata
+        if [ "$is_bids_input" = true ]; then
+            bids_sub="$bids_subject"
+            bids_ses="$bids_session"
+            log "Using BIDS labels from input filename"
+        elif [ -n "$subject_id_input" ]; then
+            bids_sub="$subject_id_input"
+            bids_ses=""
+            log "Using subject_id from config: $bids_sub"
+        else
+            die "BIDS output enabled but no subject ID available. Either provide BIDS-formatted input or set subject_id in config."
+        fi
+
+        log "BIDS subject: sub-$bids_sub"
+        [ -n "$bids_ses" ] && log "BIDS session: ses-$bids_ses"
+    fi
+}
+
+# Create BIDS derivatives output structure
+create_bids_output() {
+    log "Creating BIDS derivatives output structure"
+
+    local bids_deriv_dir="${export_dir}/derivatives/aslscp"
+
+    # Build path with optional session
+    if [ -n "$bids_ses" ]; then
+        bids_output_dir="${bids_deriv_dir}/sub-${bids_sub}/ses-${bids_ses}/perf"
+        bids_prefix="sub-${bids_sub}_ses-${bids_ses}"
+    else
+        bids_output_dir="${bids_deriv_dir}/sub-${bids_sub}/perf"
+        bids_prefix="sub-${bids_sub}"
+    fi
+
+    mkdir -p "$bids_output_dir"
+
+    # Create dataset_description.json
+    cat > "${bids_deriv_dir}/dataset_description.json" << 'BIDS_DESC'
+{
+    "Name": "ASLscp",
+    "BIDSVersion": "1.8.0",
+    "DatasetType": "derivative",
+    "GeneratedBy": [
+        {
+            "Name": "ASLscp",
+            "Description": "Self-Contained Processing for single-PLD ASL data",
+            "CodeURL": "https://github.com/kjobson-neuro/ASLscp"
+        }
+    ]
+}
+BIDS_DESC
+
+    log "BIDS output directory: $bids_output_dir"
+    log "BIDS file prefix: $bids_prefix"
+}
+
+# Package outputs in BIDS format
+package_bids_outputs() {
+    log "Packaging BIDS outputs"
+
+    create_bids_output
+
+    # Copy and rename CBF map
+    if [ -f "${work_dir}/cbf.nii.gz" ]; then
+        cp "${work_dir}/cbf.nii.gz" "${bids_output_dir}/${bids_prefix}_desc-cbf_asl.nii.gz"
+
+        # Create sidecar JSON
+        cat > "${bids_output_dir}/${bids_prefix}_desc-cbf_asl.json" << BIDS_CBF_JSON
+{
+    "Description": "Cerebral blood flow map",
+    "Units": "mL/100g/min",
+    "LabelingDuration": ${ld},
+    "PostLabelingDelay": ${pld},
+    "BackgroundSuppressionPulseNumber": ${nbs},
+    "M0ScaleFactor": ${m0_scale},
+    "Sources": ["bids::sub-${bids_sub}${bids_ses:+/ses-${bids_ses}}/perf/${bids_prefix}_asl.nii.gz"]
+}
+BIDS_CBF_JSON
+    fi
+
+    # Copy and rename tSNR map
+    if [ -f "${work_dir}/tSNR_map.nii.gz" ]; then
+        cp "${work_dir}/tSNR_map.nii.gz" "${bids_output_dir}/${bids_prefix}_desc-tsnr_asl.nii.gz"
+    fi
+
+    # Copy and rename T1 map (if qt1 capable)
+    if [ -f "${work_dir}/t1.nii.gz" ]; then
+        cp "${work_dir}/t1.nii.gz" "${bids_output_dir}/${bids_prefix}_T1map.nii.gz"
+    fi
+
+    # Copy mask
+    if [ -f "${work_dir}/mask.nii.gz" ]; then
+        cp "${work_dir}/mask.nii.gz" "${bids_output_dir}/${bids_prefix}_desc-brain_mask.nii.gz"
+    fi
+
+    # Copy T1w registered outputs if available
+    if [ "$run_t1w_reg" = "true" ]; then
+        find "${work_dir}" -maxdepth 1 -name "*_reg_t1w*" -print0 | while IFS= read -r -d '' f; do
+            local fname
+            fname=$(basename "$f")
+            cp "$f" "${bids_output_dir}/${bids_prefix}_space-T1w_${fname}"
+        done
+    fi
+
+    # Copy PDFs to derivatives root (not strictly BIDS but useful)
+    if [ -f "${work_dir}/output.pdf" ]; then
+        cp "${work_dir}/output.pdf" "${bids_output_dir}/${bids_prefix}_report.pdf"
+    fi
+    if [ -f "${work_dir}/qc.pdf" ]; then
+        cp "${work_dir}/qc.pdf" "${bids_output_dir}/${bids_prefix}_qc.pdf"
+    fi
+
+    # Copy stats directory
+    if [ -d "${stats_dir}" ]; then
+        mkdir -p "${bids_output_dir}/stats"
+        cp -r "${stats_dir}"/* "${bids_output_dir}/stats/" || true
+    fi
+
+    log "BIDS outputs packaged successfully"
 }
 
 # ==============================================================================
@@ -275,7 +437,7 @@ extract_parameters() {
         log "m0_scale: ${m0_scale}"
     elif [ "$nifti_input" = true ]; then
         # NIfTI input requires manual parameters
-        die "NIfTI input requires manual parameters. Provide -l (LD), -p (PLD), -n (NBS), and m0_scale in config."
+        die "NIfTI input requires manual parameters. Provide -l (LD), -p (PLD), -n (NBS), and -k (M0_SCALE)."
     else
         # Extract from DICOM header
         log "Extracting parameters from DICOM files."
@@ -286,13 +448,13 @@ extract_parameters() {
         fi
 
         log "$dcm_file"
-        ld=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[0\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
+        ld=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" 2>/dev/null | awk -F 'sWipMemBlock.alFree\\[0\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
         log "ld: ${ld}"
-        pld=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[1\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
+        pld=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" 2>/dev/null | awk -F 'sWipMemBlock.alFree\\[1\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
         log "pld: ${pld}"
-        nbs=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[11\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
+        nbs=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" 2>/dev/null | awk -F 'sWipMemBlock.alFree\\[11\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
         log "nbs: ${nbs}"
-        m0_scale=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" | awk -F 'sWipMemBlock.alFree\\[20\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
+        m0_scale=$(iconv -f UTF-8 -t UTF-8//IGNORE "$dcm_file" 2>/dev/null | awk -F 'sWipMemBlock.alFree\\[20\\][[:space:]]*=[[:space:]]*' '{print $2}' | tr -d '[:space:]')
         log "m0_scale: ${m0_scale}"
     fi
 
@@ -424,8 +586,8 @@ preprocess_t1w() {
         # DICOM zip - extract and convert
         log "Detected DICOM zip for T1w - running dcm2niix"
         unzip -d "$t1w_dcm_dir" "$t1w_input"
-        dcm2niix -f t1w -b y -o "${t1w_dcm_dir}/" "$t1w_dcm_dir"
-        t1w_file=$(find "$t1w_dcm_dir" -maxdepth 1 -type f -name "t1w.nii*" | head -n 1)
+        dcm2niix -f %d -b y -o "${t1w_dcm_dir}/" "$t1w_dcm_dir"
+        t1w_file=$(find "$t1w_dcm_dir" -maxdepth 1 -type f \( -name "*.nii" -o -name "*.nii.gz" \) | head -n 1)
         if [ -z "$t1w_file" ]; then
             die "Failed to convert T1w DICOM to NIfTI"
         fi
@@ -831,24 +993,41 @@ generate_reports() {
 package_outputs() {
     log "Packaging outputs"
 
+    # If BIDS output is enabled, use BIDS packaging
+    if [ "$bids_output" = "true" ]; then
+        package_bids_outputs
+
+        # Also create zip archives
+        local zip_prefix="sub-${bids_sub}"
+        [ -n "$bids_ses" ] && zip_prefix="${zip_prefix}_ses-${bids_ses}"
+        zip -q -r "${export_dir}/${zip_prefix}_derivatives.zip" "${export_dir}/derivatives"
+        zip -q -r "${export_dir}/${zip_prefix}_work_dir.zip" "${work_dir}"
+        return
+    fi
+
+    # Standard (non-BIDS) output packaging
     # Move all files we want easy access to into the output directory
     find "${work_dir}" -maxdepth 1 \
         \( -name "cbf.nii.gz" -o -name "viz" -o -name "stats" -o -name "t1.nii.gz" -o -name "tSNR_map.nii.gz" -o -name "output.pdf" -o -name "qc.pdf" \) \
         -print0 | xargs -0 -I {} mv {} "${export_dir}/"
 
-    mv "${export_dir}/stats/tmp"* "${work_dir}/" 2>/dev/null || true
+    mv "${export_dir}/stats/tmp"* "${work_dir}/" || true
 
     # Copy T1w registered outputs if T1w registration was run
     if [ "$run_t1w_reg" = "true" ]; then
         # Copy the T1w file to output directory
-        cp "$t1w_file" "${export_dir}/t1w_anat.nii.gz" 2>/dev/null || true
+        cp "$t1w_file" "${export_dir}/t1w_anat.nii.gz" || true
         # Copy any registered outputs from the registration script
-        find "${work_dir}" -maxdepth 1 -name "*_reg_t1w*" -print0 | xargs -0 -I {} cp {} "${export_dir}/" 2>/dev/null || true
+        find "${work_dir}" -maxdepth 1 -name "*_reg_t1w*" -print0 | xargs -0 -I {} cp {} "${export_dir}/" || true
     fi
 
-    # Get subject ID for file naming
+    # Determine subject ID: config > Flywheel metadata
     local subject_id
-    subject_id=$(grep "^Subject:" "${work_dir}/metadata.json" | cut -d' ' -f2- || echo "")
+    if [ -n "$subject_id_input" ]; then
+        subject_id="$subject_id_input"
+    else
+        subject_id=$(grep "^Subject:" "${work_dir}/metadata.json" | cut -d' ' -f2- || echo "")
+    fi
 
     if [ -z "$subject_id" ]; then
         log "Subject ID not found, using generic names"
@@ -856,12 +1035,12 @@ package_outputs() {
         zip -q -r "${export_dir}/work_dir.zip" "${work_dir}"
     else
         log "Subject ID: $subject_id"
-        mv "${export_dir}/cbf.nii.gz" "${export_dir}/${subject_id}_cbf.nii.gz" 2>/dev/null || true
-        mv "${export_dir}/output.pdf" "${export_dir}/${subject_id}_output.pdf" 2>/dev/null || true
-        mv "${export_dir}/qc.pdf" "${export_dir}/${subject_id}_qc.pdf" 2>/dev/null || true
-        mv "${export_dir}/t1.nii.gz" "${export_dir}/${subject_id}_t1.nii.gz" 2>/dev/null || true
-        mv "${export_dir}/tSNR_map.nii.gz" "${export_dir}/${subject_id}_tSNR_map.nii.gz" 2>/dev/null || true
-        mv "${export_dir}/t1w_anat.nii.gz" "${export_dir}/${subject_id}_t1w_anat.nii.gz" 2>/dev/null || true
+        mv "${export_dir}/cbf.nii.gz" "${export_dir}/${subject_id}_cbf.nii.gz" || true
+        mv "${export_dir}/output.pdf" "${export_dir}/${subject_id}_output.pdf" || true
+        mv "${export_dir}/qc.pdf" "${export_dir}/${subject_id}_qc.pdf" || true
+        mv "${export_dir}/t1.nii.gz" "${export_dir}/${subject_id}_t1.nii.gz" || true
+        mv "${export_dir}/tSNR_map.nii.gz" "${export_dir}/${subject_id}_tSNR_map.nii.gz" || true
+        mv "${export_dir}/t1w_anat.nii.gz" "${export_dir}/${subject_id}_t1w_anat.nii.gz" || true
         zip -q -r "${export_dir}/${subject_id}_final_output.zip" "${export_dir}"
         zip -q -r "${export_dir}/${subject_id}_work_dir.zip" "${work_dir}"
     fi
@@ -875,6 +1054,7 @@ log "Starting ASLscp pipeline"
 
 extract_metadata
 preprocess_data
+validate_bids_config
 extract_parameters
 run_motion_correction
 skull_strip

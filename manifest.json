@@ -38,10 +38,20 @@
       "description": "Register CBF map to provided T1w image.",
       "type": "boolean",
       "optional": true
+    },
+    "subject_id": {
+      "description": "Subject ID for output file naming (e.g., '01' or 'SUBJ001'). If not provided, will be extracted from Flywheel metadata or input filename. Required when bids_output is enabled and input is not BIDS-formatted.",
+      "type": "string",
+      "optional": true
+    },
+    "bids_output": {
+      "description": "Output files in BIDS derivatives format. If input filenames are BIDS-compliant, subject/session labels will be extracted automatically. Otherwise, subject_id config is required.",
+      "type": "boolean",
+      "optional": true
     }
   },
   "license": "MIT",
-  "version": "0.2.1",
+  "version": "0.2.4",
   "environment": {
     "FLYWHEEL": "/flywheel/v0",
     "PYTHON_GET_PIP_URL": "https://github.com/pypa/get-pip/raw/0d8570dc44796f4369b652222cf176b3db6ac70e/public/get-pip.py",
@@ -85,7 +95,7 @@
   "custom": {
     "gear-builder": {
       "category": "analysis",
-      "image": "kjobson/aslscp:0.2.1"
+      "image": "kjobson/aslscp:0.2.4"
     },
     "flywheel": {
       "suite": "BrainScienceCenter"
