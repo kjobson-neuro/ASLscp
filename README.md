@@ -13,7 +13,7 @@ This pipeline processes **Siemens 3D pCASL data** and computes cerebral blood fl
 3. **Skull stripping** using FreeSurfer's mri_synthstrip
 4. **ASL subtraction** (label-control pairs)
 5. **CBF quantification** using the standard kinetic model as reported in the White Paper (Alsop 2015)
-6. **T1 quantification** (if data supports it - Penn Medicine sequences ONLY)
+6. **T1 quantification** (if data supports it - Siemens Penn Medicine sequences ONLY)
 7. **Registration to template space** using ANTs
 8. **ROI-based analysis** with multiple brain atlases for Alzheimer's specific regions of interest
 9. **PDF report generation** with QC images and regional CBF values
@@ -61,7 +61,7 @@ These parameters can be provided via Flywheel config, command line flags, or wil
 | `ld` | Labeling duration (microseconds) | `-l` | Extracted from DICOM header |
 | `pld` | Post-labeling delay (microseconds) | `-p` | Extracted from DICOM header |
 | `nbs` | Number of background suppressions | `-n` | Extracted from DICOM header. Set to 1 if none. |
-| `m0_scale` | M0 scaling factor | `no flag` | Extracted from DICOM header |
+| `m0_scale` | M0 scaling factor | `-k` | Extracted from DICOM header |
 | `skip_extended` | Skip registration, atlas extraction, and PDF generation | `-e` | Default: false. When true, only outputs CBF map. |
 | `run_t1w_reg` | Register CBF map to provided T1w image. | `-r` | Default: false When true, registration of CBF map to T1w will be run. |
 
@@ -82,8 +82,31 @@ For NIfTI input, parameters must always be provided manually since there are no 
 | `viz/` | Directory containing visualization images |
 | `{subject_id}_final_output.zip` | Zipped output directory |
 | `{subject_id}_work_dir.zip` | Zipped working directory with intermediate files |
+| `stats/weighted_rcbf.txt` | Weighted regional CBF values (whole brain, grey/white matter, hippocampus, PCC+precuneus) |
+| `stats/weighted_table.txt` | Weighted regional CBF values with ratio to putamen reference |
+| `stats/extracted_regions_combined.txt` | CBF values for Alzheimer's-related regions of interest |
+| `{subject_id}_t1w_anat.nii.gz` | Copy of the input T1w image (only if `-r`/`run_t1w_reg` is used) |
+| `*_reg_t1w*` | CBF map and related images registered to T1w space (only if `-r`/`run_t1w_reg` is used) |
 
 If there is no subject ID supplied, or no subject ID present when you run this container as a Flywheel gear, the outputs will not include subject ID.
+
+## Downloading and Installing the Docker Container
+
+1. **Install Docker** (if not already installed): https://docs.docker.com/get-docker/
+
+2. **Pull the container from Docker Hub:**
+
+```bash
+docker pull kjobson/aslscp:0.2.4
+```
+
+3. **Verify the image was downloaded:**
+
+```bash
+docker images kjobson/aslscp
+```
+
+> **Note:** While this container can be run standalone via `docker run`, it was primarily developed to serve as a Flywheel gear. As a result, some file paths (e.g. `/flywheel/v0/input`, `/flywheel/v0/output`) reflect Flywheel's expected directory structure rather than a generic Docker convention.
 
 ## Examples of Running the Docker Container
 
@@ -92,7 +115,7 @@ If there is no subject ID supplied, or no subject ID present when you run this c
 ```bash
 docker run -v /path/to/input:/flywheel/v0/input \
            -v /path/to/output:/flywheel/v0/output \
-           kjobson/aslscp:latest \
+           kjobson/aslscp:0.2.4 \
            -a /flywheel/v0/input/asl_dicom.zip \
            -m /flywheel/v0/input/m0_dicom.zip
 ```
@@ -104,7 +127,7 @@ If your DICOM files do not contain the acquisition parameters in the headers, pr
 ```bash
 docker run -v /path/to/input:/flywheel/v0/input \
            -v /path/to/output:/flywheel/v0/output \
-           kjobson/aslscp:latest \
+           kjobson/aslscp:0.2.4 \
            -a /flywheel/v0/input/asl_dicom.zip \
            -m /flywheel/v0/input/m0_dicom.zip \
            -l 3000000 \
@@ -119,7 +142,7 @@ For NIfTI input, provide both ASL and M0 files along with acquisition parameters
 ```bash
 docker run -v /path/to/input:/flywheel/v0/input \
            -v /path/to/output:/flywheel/v0/output \
-           kjobson/aslscp:latest \
+           kjobson/aslscp:0.2.4 \
            -a /flywheel/v0/input/asl.nii.gz \
            -m /flywheel/v0/input/m0.nii.gz \
            -l 3000000 \
@@ -134,7 +157,7 @@ To output only the CBF map without registration, atlas extraction, or PDF genera
 ```bash
 docker run -v /path/to/input:/flywheel/v0/input \
            -v /path/to/output:/flywheel/v0/output \
-           kjobson/aslscp:latest \
+           kjobson/aslscp:0.2.4 \
            -a /flywheel/v0/input/asl_dicom.zip \
            -m /flywheel/v0/input/m0_dicom.zip \
            -e
@@ -153,6 +176,7 @@ docker run -v /path/to/input:/flywheel/v0/input \
 | `-e` | Skip extended analysis (registration, atlas extraction, PDF) |
 | `-r` | Register CBF map to provided T1w image |
 | `-s` | Subject ID |
+| `-k` | M0 scaling factor |
 
 The config JSON file directly relates to Flywheel - it is not necessary for almost anything if this is being run locally.
 
@@ -202,11 +226,19 @@ The container includes:
 - **FSL 6.0.7.1** - motion correction, image math, registration tools
 - **ANTs 2.5.4** - nonlinear registration
 - **dcm2niix** - DICOM to NIfTI conversion
-- **Python 3** with: scipy, nibabel, matplotlib, nilearn, reportlab
+- **Python 3** with: scipy, nibabel, matplotlib, nilearn, reportlab, transforms3d, flywheel-sdk, aspose-words
+
+## BIDS Output Support
+
+Outputs can optionally be written in [BIDS derivatives](https://bids-specification.readthedocs.io/en/stable/derivatives/introduction.html) format by setting the `bids_output` parameter to `true` (default: `false`). If the input filename is BIDS-formatted (`sub-<label>[_ses-<label>]_*`), the subject/session labels are extracted automatically; otherwise, `subject_id` must be provided. BIDS outputs are written to `output/derivatives/aslscp/` and packaged as `{subject_id}_derivatives.zip`.
 
 ## Citation
 
 If you use this pipeline, please cite the relevant software packages and acknowledge the developers.
+
+## Contact
+
+For questions, issues, or feedback, please contact Katie Jobson at jobsonk@pennmedicine.upenn.edu.
 
 ## License
 

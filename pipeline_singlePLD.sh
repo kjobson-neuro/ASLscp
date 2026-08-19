@@ -4,7 +4,7 @@
 # Original script by Manuel Taso
 # Edited, added and uploaded to FW by krj
 #
-# Processes Siemens and GE ASL data for CBF calculation
+# Processes Siemens ASL data for CBF calculation
 #
 
 # ==============================================================================
@@ -80,8 +80,12 @@ else
     run_t1w_reg=$(jq -r '.config.run_t1w_reg // false' "$config_json_file" || echo "false")
 fi
 
-# Subject ID from config
-subject_id_input=$(jq -r '.config.subject_id // empty' "$config_json_file" || echo "")
+# Subject ID from command line or config
+if [ -n "${opt_s:-}" ]; then
+    subject_id_input="$opt_s"
+else
+    subject_id_input=$(jq -r '.config.subject_id // empty' "$config_json_file" || echo "")
+fi
 
 # BIDS output option
 bids_output=$(jq -r '.config.bids_output // false' "$config_json_file" || echo "false")
@@ -542,15 +546,10 @@ check_qt1_capability() {
 
     if [[ -f "$sidecar_json" ]]; then
         while IFS= read -r s; do
-            # Rule 1 - exact Upenn research sequence
+            # Exact Upenn research sequence
             if [[ $s =~ %CustomerSeq%\\upenn_spiral_pcasl ]]; then
                 qt1_capable=true
                 break
-            fi
-            # Rule 2 - GE spiral Vnn (nn >= 23) *without* _Hwem
-            if [[ $s =~ %CustomerSeq%\\SPIRAL_V([0-9]{2})_GE ]]; then
-                ver=${BASH_REMATCH[1]}
-                (( 10#$ver >= 23 )) && [[ ! $s =~ _Hwem ]] && { qt1_capable=true; break; }
             fi
         done < <(jq -r '.. | strings' "$sidecar_json")
     else
