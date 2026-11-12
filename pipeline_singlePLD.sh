@@ -12,11 +12,12 @@
 # ==============================================================================
 
 script_name=$(basename "$0")
-syntax="${script_name} [-a ASL input][-m M0 input][-s SubjectID][-l LD][-p PLD][-n NBS][-k M0_SCALE][-t T1w][-e][-r]"
+syntax="${script_name} [-a ASL input][-m M0 input][-s SubjectID][-l LD][-p PLD][-n NBS][-k M0_SCALE][-t T1w][-e][-r][-b]"
 
-while getopts "a:c:k:l:m:n:p:s:t:er" arg; do
+while getopts "a:c:k:l:m:n:p:s:t:erb" arg; do
     case "$arg" in
         a) opt_a="$OPTARG" ;;
+        b) opt_b=1 ;;
         c) opt_c="$OPTARG" ;;
         e) opt_e=1 ;;
         k) opt_k="$OPTARG" ;;
@@ -88,7 +89,11 @@ else
 fi
 
 # BIDS output option
-bids_output=$(jq -r '.config.bids_output // false' "$config_json_file" || echo "false")
+if [ -n "${opt_b:-}" ]; then
+    bids_output="true"
+else
+    bids_output=$(jq -r '.config.bids_output // false' "$config_json_file" || echo "false")
+fi
 
 
 # ==============================================================================
@@ -120,7 +125,6 @@ asl_dcm_dir="${work_dir}/asl_dcmdir"
 [ -e "$asl_dcm_dir" ] || mkdir "$asl_dcm_dir"
 
 t1w_dcm_dir="${work_dir}/t1w_dcmdir"
-[ -e "$t1w_dcm_dir" ] || mkdir "$t1w_dcm_dir"
 
 stats_dir="${export_dir}/stats"
 [ -e "$stats_dir" ] || mkdir "$stats_dir"
@@ -186,7 +190,7 @@ validate_bids_config() {
         # Parse input filename for BIDS info
         parse_bids_filename "$asl_zip"
 
-        # Determine subject ID: BIDS input > config > Flywheel metadata
+        # Determine subject ID: BIDS input > command line or config
         if [ "$is_bids_input" = true ]; then
             bids_sub="$bids_subject"
             bids_ses="$bids_session"
@@ -331,16 +335,22 @@ readonly target_regions=(
 # ==============================================================================
 
 extract_metadata() {
-    log "Extracting metadata"
-    touch "${work_dir}/metadata.json"
-    python3 "${exe_dir}/flywheel_context.py" -dir "${work_dir}"
-
-    if [ ! -f "${work_dir}/metadata.json" ]; then
-        log_error "Failed to generate metadata file"
+    # Only runs on Flywheel (API key present in config.json)
+    local api_key
+    api_key=$(jq -r '.inputs.api_key.key // empty' "$config_json_file" 2>/dev/null || echo "")
+    if [ -z "$api_key" ]; then
+        log "No Flywheel API key found, skipping metadata extraction"
+        return 0
     fi
 
-    metadata_file="${work_dir}/metadata.json"
-    log "Metadata file created at: $metadata_file"
+    log "Extracting metadata"
+    python3 "${exe_dir}/flywheel_context.py" -dir "${work_dir}"
+
+    if [ ! -f "${work_dir}/metadata.txt" ]; then
+        log_error "Failed to generate metadata file"
+    else
+        log "Metadata file created at: ${work_dir}/metadata.txt"
+    fi
 }
 
 # ==============================================================================
@@ -574,6 +584,8 @@ check_qt1_capability() {
 
 preprocess_t1w() {
     log "Preprocessing T1w input"
+
+    [ -e "$t1w_dcm_dir" ] || mkdir -p "$t1w_dcm_dir"
 
     # Detect input type and process accordingly
     if [[ "$t1w_input" == *.nii.gz ]] || [[ "$t1w_input" == *.nii ]]; then
@@ -1020,12 +1032,14 @@ package_outputs() {
         find "${work_dir}" -maxdepth 1 -name "*_reg_t1w*" -print0 | xargs -0 -I {} cp {} "${export_dir}/" || true
     fi
 
-    # Determine subject ID: config > Flywheel metadata
+    # Determine subject ID: command line or config > Flywheel metadata
     local subject_id
     if [ -n "$subject_id_input" ]; then
         subject_id="$subject_id_input"
+    elif [ -f "${work_dir}/metadata.txt" ]; then
+        subject_id=$(grep "^Subject:" "${work_dir}/metadata.txt" | cut -d' ' -f2- || echo "")
     else
-        subject_id=$(grep "^Subject:" "${work_dir}/metadata.json" | cut -d' ' -f2- || echo "")
+        subject_id=""
     fi
 
     if [ -z "$subject_id" ]; then

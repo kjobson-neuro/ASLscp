@@ -51,16 +51,16 @@
     }
   },
   "license": "MIT",
-  "version": "0.2.4",
+  "version": "0.3.3",
   "environment": {
     "FLYWHEEL": "/flywheel/v0",
     "PYTHON_GET_PIP_URL": "https://github.com/pypa/get-pip/raw/0d8570dc44796f4369b652222cf176b3db6ac70e/public/get-pip.py",
     "PATH": ":/opt/freesurfer/bin:/opt/freesurfer/tktools:/opt/freesurfer/mni/bin:/opt/fsl-6.0.7.1/bin:/opt/ants-2.5.4/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "LANG": "en_US.UTF-8",
-    "PYTHON_VERSION": "3.13.0",
+    "PYTHON_VERSION": "3.10",
     "PWD": "/flywheel/v0",
     "PYTHON_GET_PIP_SHA256": "96461deced5c2a487ddc65207ec5a9cffeca0d34e7af7ea1afc470ff0d746207",
-    "PYTHONPATH": "/usr/local/lib/python3.12/site-packages:/usr/local/flywheel/lib/",
+    "PYTHONPATH": "/usr/local/lib/python3.10/dist-packages:/usr/local/flywheel/lib/",
     "BASEDIR": "/opt/base",
     "MINC_LIB_DIR": "/opt/freesurfer/mni/lib",
     "FREESURFER_HOME": "/opt/freesurfer",
@@ -95,7 +95,7 @@
   "custom": {
     "gear-builder": {
       "category": "analysis",
-      "image": "kjobson/aslscp:0.2.4"
+      "image": "kjobson/aslscp:0.3.3"
     },
     "flywheel": {
       "suite": "BrainScienceCenter"
