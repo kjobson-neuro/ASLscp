@@ -344,7 +344,7 @@ extract_metadata() {
     fi
 
     log "Extracting metadata"
-    python3 "${exe_dir}/flywheel_context.py" -dir "${work_dir}"
+    /usr/bin/python3 "${exe_dir}/flywheel_context.py" -dir "${work_dir}"
 
     if [ ! -f "${work_dir}/metadata.txt" ]; then
         log_error "Failed to generate metadata file"
@@ -357,75 +357,53 @@ extract_metadata() {
 # DATA PREPROCESSING
 # ==============================================================================
 
+# Copy NIfTI input as-is, or unzip DICOM input and convert with dcm2niix; sets nifti_path
+load_input() {
+    local input="$1"
+    local dir="$2"
+    local label="$3"
+
+    if [[ "$input" == *.nii.gz ]] || [[ "$input" == *.nii ]]; then
+        log "Detected NIfTI input for ${label} - skipping dcm2niix"
+        cp "$input" "${dir}/"
+        nifti_path="${dir}/$(basename "$input")"
+    elif file "$input" | grep -q 'Zip archive data'; then
+        unzip -d "$dir" "$input"
+        dcm2niix -f %d -b y -o "${dir}/" "$dir"
+        nifti_path=$(find "$dir" -maxdepth 1 -type f -name "*.nii" | head -n 1)
+
+        # Dcm2niix doesn't always work first try, so redo once if no file is present
+        if [ -z "$nifti_path" ]; then
+            log "No NIfTI found for ${label}. Retrying dcm2niix..."
+            sleep 5
+            dcm2niix -f %d -b y -o "${dir}/" "$dir"
+            nifti_path=$(find "$dir" -maxdepth 1 -type f -name "*.nii" | head -n 1)
+        fi
+
+        [ -n "$nifti_path" ] || die "No NIfTI found for ${label} after 2 attempts. Exiting."
+    else
+        die "${label} input must be a DICOM zip file or NIfTI file (.nii or .nii.gz)"
+    fi
+}
+
 preprocess_data() {
     log "Starting data preprocessing"
 
-    # Detect input type and process accordingly
-    if [[ "$asl_zip" == *.nii.gz ]] || [[ "$asl_zip" == *.nii ]]; then
-        # NIfTI input - copy directly, skip dcm2niix
-        log "Detected NIfTI input for ASL - skipping dcm2niix"
-        nifti_input=true
-        cp "$asl_zip" "${asl_dcm_dir}/"
-        asl_file="${asl_dcm_dir}/$(basename "$asl_zip")"
-    elif file "$asl_zip" | grep -q 'Zip archive data'; then
-        # DICOM zip
-        unzip -d "$asl_dcm_dir" "$asl_zip"
-        dcm2niix -f %d -b y -o "${asl_dcm_dir}/" "$asl_dcm_dir"
-        nifti_input=false
-    else
-        die "ASL input must be a DICOM zip file or NIfTI file (.nii or .nii.gz)"
-    fi
+    load_input "$asl_zip" "$asl_dcm_dir" "ASL"
+    asl_file="$nifti_path"
 
-    # Process M0 input
+    load_input "$m0_zip" "$m0_dcm_dir" "M0"
+    m0_file="$nifti_path"
+
+    # Parameters are read from the M0 DICOM, so this follows the M0 input type
     if [[ "$m0_zip" == *.nii.gz ]] || [[ "$m0_zip" == *.nii ]]; then
-        # NIfTI input - copy directly, skip dcm2niix
-        log "Detected NIfTI input for M0 - skipping dcm2niix"
-        cp "$m0_zip" "${m0_dcm_dir}/"
-        m0_file="${m0_dcm_dir}/$(basename "$m0_zip")"
-    elif file "$m0_zip" | grep -q 'Zip archive data'; then
-        # DICOM zip
-        unzip -d "$m0_dcm_dir" "$m0_zip"
-        dcm2niix -f %d -b y -o "${m0_dcm_dir}/" "$m0_dcm_dir"
+        nifti_input=true
     else
-        die "M0 input must be a DICOM zip file or NIfTI file (.nii or .nii.gz)"
+        nifti_input=false
     fi
 
-    # For DICOM input, find the converted NIfTI files
-    if [ "$nifti_input" = false ]; then
-        # Dcm2niix doesn't always work first try, so check and redo if files aren't present
-        local attempt=1
-        local max_attempt=2
-
-        while (( attempt <= max_attempt )); do
-            log "Attempt $attempt of $max_attempt..."
-
-            asl_file=$(find "$asl_dcm_dir" -maxdepth 1 -type f -name "*ASL.nii")
-            m0_file=$(find "$m0_dcm_dir" -maxdepth 1 -type f -name "*M0.nii")
-
-            log "ASL file: $asl_file"
-            log "M0 file: $m0_file"
-
-            if [[ -n "$asl_file" && -n "$m0_file" ]]; then
-                log "Both files found: $asl_file and $m0_file"
-                break
-            else
-                if (( attempt < max_attempt )); then
-                    log "Files missing. Retrying..."
-                    for dir_name in ${asl_zip} ${m0_zip}; do
-                        dcm2niix -f %d -b y -o "${work_dir}/" "${dir_name}/"
-                    done
-                else
-                    die "Files still missing after $max_attempt attempts. Exiting."
-                fi
-            fi
-            (( attempt++ ))
-            sleep 5
-        done
-    else
-        log "NIfTI input detected"
-        log "ASL file: $asl_file"
-        log "M0 file: $m0_file"
-    fi
+    log "ASL file: $asl_file"
+    log "M0 file: $m0_file"
 }
 
 # ==============================================================================
@@ -485,15 +463,26 @@ run_motion_correction() {
     log "Running motion correction"
 
     # Merge Data
-    fslmerge -t "${work_dir}/all_data.nii.gz" "$m0_file" "$asl_file"
+    merge_out=$(fslmerge -t "${work_dir}/all_data.nii.gz" "$m0_file" "$asl_file" 2>&1)
+    echo "$merge_out"
+
+    # Fallback if merge failed or orientations differ: match orientation, then resample M0 onto the ASL grid (header-based, no registration)
+    if [ ! -f "${work_dir}/all_data.nii.gz" ] || grep -q "Inconsistent orientations" <<< "$merge_out"; then
+        log "fslmerge failed - reorienting and resampling M0 to ASL grid"
+        fslreorient2std "$m0_file" "${work_dir}/m0_std.nii.gz"
+        fslreorient2std "$asl_file" "${work_dir}/asl_std.nii.gz"
+        flirt -in "${work_dir}/m0_std.nii.gz" -ref "${work_dir}/asl_std.nii.gz" -applyxfm -usesqform -out "${work_dir}/m0_std.nii.gz"
+        fslmerge -t "${work_dir}/all_data.nii.gz" "${work_dir}/m0_std.nii.gz" "${work_dir}/asl_std.nii.gz"
+    fi
 
     # Motion correction
     mcflirt -in "${work_dir}/all_data.nii.gz" -out "${work_dir}/mc.nii.gz"
 
-    # Split the data back up after motion correction
+    # Split the data back up after motion correction (ASL starts after however many M0 volumes there are)
+    n_m0=$(fslnvols "$m0_file")
     fslroi "${work_dir}/mc.nii.gz" "${work_dir}/m0_mc.nii.gz" 0 1
     fslroi "${work_dir}/mc.nii.gz" "${work_dir}/m0_ir_mc.nii.gz" 0 2
-    fslroi "${work_dir}/mc.nii.gz" "${work_dir}/asl_mc.nii.gz" 2 -1
+    fslroi "${work_dir}/mc.nii.gz" "${work_dir}/asl_mc.nii.gz" "$n_m0" -1
 }
 
 # ==============================================================================
@@ -513,16 +502,15 @@ skull_strip() {
 run_asl_subtraction() {
     log "Running ASL subtraction"
 
-    # If statement to check for nbs of 3 - this is from old data, should not come up for any protocol 2023 and on
-    if [ "$nbs" == 3 ]; then
-        asl_file --data="${work_dir}/asl_mc.nii.gz" --ntis=1 --iaf=ct --diff --out="${work_dir}/sub.nii.gz"
-        log "nbs is 3, switching label and control"
-    else
-        asl_file --data="${work_dir}/asl_mc.nii.gz" --ntis=1 --iaf=tc --diff --out="${work_dir}/sub.nii.gz"
-        log "nbs is greater than 3, no changes made to pipeline"
-    fi
-
+    asl_file --data="${work_dir}/asl_mc.nii.gz" --ntis=1 --iaf=tc --diff --out="${work_dir}/sub.nii.gz"
     fslmaths "${work_dir}/sub.nii.gz" -Tmean "${work_dir}/sub_av.nii.gz"
+
+    # Negative mean difference in the brain means label and control are the other way around
+    if [[ $(fslstats "${work_dir}/sub_av.nii.gz" -k "${work_dir}/mask.nii.gz" -M) == -* ]]; then
+        log "Negative mean difference signal, switching label and control"
+        asl_file --data="${work_dir}/asl_mc.nii.gz" --ntis=1 --iaf=ct --diff --out="${work_dir}/sub.nii.gz"
+        fslmaths "${work_dir}/sub.nii.gz" -Tmean "${work_dir}/sub_av.nii.gz"
+    fi
 }
 
 # ==============================================================================
@@ -531,7 +519,7 @@ run_asl_subtraction() {
 
 calculate_cbf() {
     log "Calculating CBF"
-    python3 /flywheel/v0/workflows/cbf_calc.py \
+    /usr/bin/python3 /flywheel/v0/workflows/cbf_calc.py \
         -m0 "${work_dir}/m0_mc.nii.gz" \
         -asl "${work_dir}/sub_av.nii.gz" \
         -m "${work_dir}/mask.nii.gz" \
@@ -563,12 +551,12 @@ check_qt1_capability() {
             fi
         done < <(jq -r '.. | strings' "$sidecar_json")
     else
-        log "Warning: side-car JSON not found - falling back to filename test."
+        log "Warning: side-car JSON not found - assuming no T1 quantification."
     fi
 
     if [ "$qt1_capable" = true ]; then
         log "Version is greater than 22. Generating quantitative T1."
-        python3 /flywheel/v0/workflows/t1fit.py \
+        /usr/bin/python3 /flywheel/v0/workflows/t1fit.py \
             -m0_ir "${work_dir}/m0_ir_mc.nii.gz" \
             -m "${work_dir}/mask.nii.gz" \
             -out "${work_dir}" \
@@ -711,7 +699,8 @@ format_roi_stats() {
         }' | sed 's/[[:space:]]$//')
 
         # Skip lines with 'missing label' or bad entries
-        [[ -z "$region" || "$region" == "0" || "$region" == *"missing label"* || "$voxels" < "10" ]] && continue
+        [[ -z "$region" || "$region" == "0" || "$region" == *"missing label"* ]] && continue
+        (( voxels < 10 )) && continue
 
         formatted_mean=$(printf "%.1f" "$mean_cbf")
         formatted_std=$(printf "%.1f" "$std_dev")
@@ -843,7 +832,7 @@ calculate_weighted_rcbf() {
 
     # White Matter
     if [[ -n "$white_matter_weighted" && "$white_matter_weighted" =~ ^[0-9.]+$ ]]; then
-        white_matter_vox=$(echo "$white_right_vox + $white_right_vox" | bc -l)
+        white_matter_vox=$(echo "$white_right_vox + $white_left_vox" | bc -l)
         echo "White_Matter L+R | $white_matter_weighted | $white_matter_vox" >> "$weighted_rcbf"
     else
         log "White_Matter_L+R value is not a number"
@@ -867,9 +856,6 @@ calculate_weighted_rcbf() {
 
     cat "$weighted_rcbf"
 
-    # Calculate reference CBF values
-    wholebrain_cbf=$(sed -n 's/[^0-9]*\([0-9]\+\).*/\1/p; q' "${stats_dir}/cbf_wholebrain.txt")
-
     # Add ratio columns to extracted file
     local temp_file="${stats_dir}/temp_ratio_calc.txt"
     awk -F '|' -v put_cbf="$putamen_weighted" '
@@ -883,7 +869,7 @@ calculate_weighted_rcbf() {
         mean = $2 + 0
         voxels = $3 + 0
 
-        rCBF = (mean != 0) ? mean / put_cbf : "NA"
+        rCBF = (mean != 0 && put_cbf + 0 != 0) ? mean / put_cbf : "NA"
 
         printf "%s | %.0f | %.1f | %.0f\n", \
             $1, mean, rCBF, voxels
@@ -949,7 +935,7 @@ create_visualizations() {
             "${work_dir}/swarp.nii.gz" \
             "${work_dir}/ind2temp0GenericAffine.mat"
 
-        python3 /flywheel/v0/workflows/viz.py \
+        /usr/bin/python3 /flywheel/v0/workflows/viz.py \
             -cbf "${work_dir}/s_cbf_1mm.nii.gz" \
             -t1 "${work_dir}/t1.nii.gz" \
             -out "${viz_dir}/" \
@@ -958,7 +944,7 @@ create_visualizations() {
             -mask "${work_dir}/mask_1mm.nii.gz"
     else
         log "Version is 22 or lower. Cannot generate viz with quantitative T1."
-        python3 /flywheel/v0/workflows/not1_viz.py \
+        /usr/bin/python3 /flywheel/v0/workflows/not1_viz.py \
             -cbf "${work_dir}/s_cbf_1mm.nii.gz" \
             -out "${viz_dir}/" \
             -seg_folder "${work_dir}/" \
@@ -975,14 +961,14 @@ generate_reports() {
     log "Generating PDF reports"
 
     if [ "$qt1_capable" = true ]; then
-        python3 /flywheel/v0/workflows/pdf.py \
+        /usr/bin/python3 /flywheel/v0/workflows/pdf.py \
             -viz "${viz_dir}" \
             -stats "${stats_dir}/" \
             -out "${work_dir}/" \
             -seg_folder "${work_dir}/" \
             -seg "${viz_roi_list[@]}"
     else
-        python3 /flywheel/v0/workflows/not1_pdf.py \
+        /usr/bin/python3 /flywheel/v0/workflows/not1_pdf.py \
             -viz "${viz_dir}" \
             -stats "${stats_dir}/" \
             -out "${work_dir}/" \
@@ -990,7 +976,7 @@ generate_reports() {
             -seg "${viz_roi_list[@]}"
     fi
 
-    python3 /flywheel/v0/workflows/qc.py \
+    /usr/bin/python3 /flywheel/v0/workflows/qc.py \
         -viz "${viz_dir}" \
         -out "${work_dir}" \
         -seg_folder "${work_dir}/" \

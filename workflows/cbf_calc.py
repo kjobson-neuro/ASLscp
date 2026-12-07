@@ -46,11 +46,14 @@ cbf[np.isinf(cbf) | np.isnan(cbf)] = 0
 
 cbf = cbf * mask_data
 
+hdr = nib.load(namemask).header
+hdr.set_data_dtype(np.float32)
 modified_img = nib.Nifti1Image(
-    cbf, nib.load(namemask).affine, nib.load(namemask).header
+    cbf.astype(np.float32), nib.load(namemask).affine, hdr
 )
 
 out_dir = args.out
 print(out_dir)
 nameout = os.path.join(out_dir, "cbf.nii.gz")
 nib.save(modified_img, nameout)
+
